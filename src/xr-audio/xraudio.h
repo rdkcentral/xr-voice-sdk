@@ -225,7 +225,7 @@ typedef int16_t         xraudio_sample_t;
 typedef struct {
    uint32_t                  chan_selected;
    xraudio_kwd_endpoints_t   endpoints;
-   xraudio_kwd_chan_result_t channels[XRAUDIO_INPUT_MAX_CHANNEL_QTY]; // unused by the native HAL, kept so the layout is the same in every build
+   xraudio_kwd_chan_result_t channels[XRAUDIO_INPUT_MAX_CHANNEL_QTY];
    const char *              detector_name;
    const char *              dsp_name;
    float                     sensitivity;

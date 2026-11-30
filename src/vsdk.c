@@ -696,61 +696,58 @@ void *vsdk_load_plugin_ffv_hal(bool *out_enabled) {
 
    dlerror();  // Clear any existing error
 
-   xraudio_hal_plugin_api_get_t plugin_api_get = (xraudio_hal_plugin_api_get_t)dlsym(handle, "xraudio_hal_plugin_api_get");
+   #ifdef USE_RDKE_HAL
+   // The RDK-E build only works through the xr_ffv_hal_interface adapter. A legacy xraudio HAL plugin is not supported.
+   xr_ffv_hal_plugin_func_get_t ffv_plugin_func_get = (xr_ffv_hal_plugin_func_get_t)dlsym(handle, "xr_ffv_hal_plugin_func_get");
    char *error = dlerror();
 
-   #ifdef USE_RDKE_HAL
-   if(error != NULL) {
-      dlerror();  // Clear any existing error
-      xr_ffv_hal_plugin_func_get_t ffv_plugin_func_get = (xr_ffv_hal_plugin_func_get_t)dlsym(handle, "xr_ffv_hal_plugin_func_get");
-      error = dlerror();
-
-      if(error == NULL && ffv_plugin_func_get != NULL) {
-         xr_ffv_hal_plugin_func_t *ffv_api = ffv_plugin_func_get();
-         if((ffv_api == NULL) ||
-            (ffv_api->get_handle == NULL) ||
-            (ffv_api->destroy == NULL) ||
-            (ffv_api->get_capabilities == NULL) ||
-            (ffv_api->get_state == NULL) ||
-            (ffv_api->get_status == NULL) ||
-            (ffv_api->get_channel_status == NULL) ||
-            (ffv_api->get_keyword_meta_data == NULL) ||
-            (ffv_api->set_configuration == NULL) ||
-            (ffv_api->register_event_listeners == NULL) ||
-            (ffv_api->unregister_event_listeners == NULL) ||
-            (ffv_api->open == NULL) ||
-            (ffv_api->close == NULL) ||
-            (ffv_api->open_channel == NULL) ||
-            (ffv_api->close_channel == NULL) ||
-            (ffv_api->set_privacy_state == NULL) ||
-            (ffv_api->set_power_mode == NULL)) {
-            XLOGD_ERROR("FFV HAL interface API incomplete");
-            if(dlclose(handle) != 0) {
-               const char *err = dlerror();
-               XLOGD_ERROR("dlclose failed for FFV HAL <%s>", (err != NULL) ? err : "unknown error");
-            }
-            return(NULL);
-         }
-
-         XLOGD_INFO("Loading required plugin HAL through xr_ffv_hal_interface adapter.");
-         vsdk_ffv_adapter_set_interface_plugin(ffv_api);
-         g_vsdk.hal_plugin = vsdk_ffv_adapter_api_get();
-
-         if(out_enabled != NULL) {
-            *out_enabled = false;
-         }
-
-         return(handle);
+   if(error != NULL || ffv_plugin_func_get == NULL) {
+      XLOGD_ERROR("Required FFV HAL interface not present, error <%s>. Legacy xraudio HAL plugins are not supported in this build.", (error != NULL) ? error : "getter is NULL");
+      if(dlclose(handle) != 0) {
+         const char *err = dlerror();
+         XLOGD_ERROR("dlclose failed for FFV HAL <%s>", (err != NULL) ? err : "unknown error");
       }
-      if(error == NULL) {
-         XLOGD_ERROR("FFV HAL interface getter is NULL");
-         if(dlclose(handle) != 0) {
-            XLOGD_ERROR("dlclose failed for FFV HAL <%s>", dlerror());
-         }
-         return(NULL);
-      }
+      return(NULL);
    }
-   #endif
+
+   xr_ffv_hal_plugin_func_t *ffv_api = ffv_plugin_func_get();
+   if((ffv_api == NULL) ||
+      (ffv_api->get_handle == NULL) ||
+      (ffv_api->destroy == NULL) ||
+      (ffv_api->get_capabilities == NULL) ||
+      (ffv_api->get_state == NULL) ||
+      (ffv_api->get_status == NULL) ||
+      (ffv_api->get_channel_status == NULL) ||
+      (ffv_api->get_keyword_meta_data == NULL) ||
+      (ffv_api->set_configuration == NULL) ||
+      (ffv_api->register_event_listeners == NULL) ||
+      (ffv_api->unregister_event_listeners == NULL) ||
+      (ffv_api->open == NULL) ||
+      (ffv_api->close == NULL) ||
+      (ffv_api->open_channel == NULL) ||
+      (ffv_api->close_channel == NULL) ||
+      (ffv_api->set_privacy_state == NULL) ||
+      (ffv_api->set_power_mode == NULL)) {
+      XLOGD_ERROR("FFV HAL interface API incomplete");
+      if(dlclose(handle) != 0) {
+         const char *err = dlerror();
+         XLOGD_ERROR("dlclose failed for FFV HAL <%s>", (err != NULL) ? err : "unknown error");
+      }
+      return(NULL);
+   }
+
+   XLOGD_INFO("Loading required plugin HAL through xr_ffv_hal_interface adapter.");
+   vsdk_ffv_adapter_set_interface_plugin(ffv_api);
+   g_vsdk.hal_plugin = vsdk_ffv_adapter_api_get();
+
+   if(out_enabled != NULL) {
+      *out_enabled = false;
+   }
+
+   return(handle);
+   #else
+   xraudio_hal_plugin_api_get_t plugin_api_get = (xraudio_hal_plugin_api_get_t)dlsym(handle, "xraudio_hal_plugin_api_get");
+   char *error = dlerror();
 
    if(error != NULL || plugin_api_get == NULL) {
       XLOGD_ERROR("Required plugin HAL not present, error <%s>", (error != NULL) ? error : "getter is NULL");
@@ -821,6 +818,7 @@ void *vsdk_load_plugin_ffv_hal(bool *out_enabled) {
    XLOGD_INFO("Loaded required plugin HAL.");
       
    return(handle);
+   #endif
 }
 
 void *vsdk_load_plugin_ffv_sdf(void) {

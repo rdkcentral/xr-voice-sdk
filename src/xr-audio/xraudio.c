@@ -482,7 +482,6 @@ xraudio_result_t xraudio_open(xraudio_object_t object, xraudio_power_mode_t powe
       return(XRAUDIO_RESULT_ERROR_PARAMS);
    }
 
-   XLOGD_INFO("power mode <%s>", xraudio_power_mode_str(power_mode));
    XRAUDIO_API_MUTEX_LOCK();
 
    if(obj->opened) {
@@ -597,6 +596,9 @@ xraudio_result_t xraudio_open(xraudio_object_t object, xraudio_power_mode_t powe
          privacy_mode = true;
          g_xraudio_process.privacy_mode = true;
       }
+   }
+   if(result == XRAUDIO_RESULT_OK && obj->hal_plugin == vsdk_ffv_adapter_api_get()) {
+      xraudio_native_detect_prepare(obj->msgq_main); // The HAL can call back as soon as the input opens below
    }
    #endif
    xraudio_hal_dsp_config_t *dsp_config = NULL;

@@ -36,10 +36,7 @@
 #include "xraudio.h"
 #include "xraudio_private.h"
 #include "xraudio_atomic.h"
-#include "xr_ffv_hal_interface.h"
-#ifdef USE_RDKE_HAL
 #include "vsdk_ffv_adapter.h"
-#endif
 #include "adpcm.h"
 #ifdef XRAUDIO_DECODE_OPUS
 #include "xraudio_opus.h"
@@ -559,6 +556,26 @@ static xraudio_session_voice_t g_voice_session = {0};
 // keyword that arrives while it is stopped is ignored and the HAL is rearmed when detection resumes.
 static xraudio_atomic_int_t g_ffv_detect_armed  = 1; // Only cleared for the native HAL, so other HALs are unaffected
 static xraudio_atomic_int_t g_ffv_detect_missed = 0;
+
+// Must run before the native keyword channel is opened, because the HAL can call back as soon as it is open
+void xraudio_native_detect_prepare(xr_mq_t msgq) {
+   if(!g_voice_session.init) {
+      g_voice_session = (xraudio_session_voice_t) { .init              = true,
+                                                    .detecting         = 0,
+                                                    .sources_supported = XRAUDIO_DEVICE_INPUT_NONE,
+                                                    .source            = { XRAUDIO_DEVICE_INPUT_INVALID } };
+   }
+   // The main queue is recreated whenever audio is reopened
+   g_voice_session.msgq = msgq;
+
+   // No session can be in flight while audio is closed, so start with every group free. A
+   // native keyword detection then only acquires a free group instead of overwriting its owner.
+   for(uint32_t group = XRAUDIO_INPUT_SESSION_GROUP_DEFAULT; group < XRAUDIO_INPUT_SESSION_GROUP_QTY; group++) {
+      xraudio_atomic_int_set(&g_voice_session.source[group], XRAUDIO_DEVICE_INPUT_NONE);
+   }
+   xraudio_atomic_int_set(&g_ffv_detect_armed, 0);  // The router arms detection once audio is open
+   xraudio_atomic_int_set(&g_ffv_detect_missed, 0);
+}
 #endif
 
 void *xraudio_main_thread(void *param) {
@@ -593,25 +610,11 @@ void *xraudio_main_thread(void *param) {
 
    if(!g_voice_session.init) {
       g_voice_session = (xraudio_session_voice_t) { .init              = true,
+                                                    .msgq              = state->params.msgq,
                                                     .detecting         = 0,
                                                     .sources_supported = XRAUDIO_DEVICE_INPUT_NONE,
                                                     .source            = { XRAUDIO_DEVICE_INPUT_INVALID } };
    }
-
-   // The main queue is recreated when audio is reopened after a power-mode change
-   g_voice_session.msgq = state->params.msgq;
-
-   #ifdef USE_RDKE_HAL
-   if(state->params.hal_plugin == vsdk_ffv_adapter_api_get()) {
-      // No session can be in flight when the thread is created, so start with every group free. A
-      // native keyword detection then only acquires a free group instead of overwriting its owner.
-      for(uint32_t group = XRAUDIO_INPUT_SESSION_GROUP_DEFAULT; group < XRAUDIO_INPUT_SESSION_GROUP_QTY; group++) {
-         xraudio_atomic_int_set(&g_voice_session.source[group], XRAUDIO_DEVICE_INPUT_NONE);
-      }
-      xraudio_atomic_int_set(&g_ffv_detect_armed, 0);  // The router arms detection once audio is open
-      xraudio_atomic_int_set(&g_ffv_detect_missed, 0);
-   }
-   #endif
 
    state->record.recording            = false;
    state->record.fd                   = -1;
@@ -2150,11 +2153,11 @@ void xraudio_msg_async_session_begin(xraudio_thread_state_t *state, void *msg) {
    memset(&detector_result, 0, sizeof(xraudio_keyword_detector_result_t));
 
    //mic fd may have changed with firmware load
-   if(!xraudio_devices_input_local_is_valid(begin->source)) {
-      XLOGD_ERROR("not a valid local device");
-   } else {
-      #ifdef USE_RDKE_HAL
-      if(state->params.hal_plugin == vsdk_ffv_adapter_api_get()) {
+   #ifdef USE_RDKE_HAL
+   if(state->params.hal_plugin == vsdk_ffv_adapter_api_get()) {
+      if(!xraudio_devices_input_local_is_valid(begin->source)) {
+         XLOGD_ERROR("not a valid local device");
+      } else {
          // Reuse the keyword pipe: reopening would discard the detected command's buffered audio.
          xraudio_hal_obj_t input = (state->params.hal_input_obj != NULL) ? state->params.hal_input_obj : state->params.hal_obj;
          xraudio_hal_input_obj_t opened = state->params.hal_plugin->input_open(input, begin->source, begin->format, &configuration);
@@ -2164,15 +2167,13 @@ void xraudio_msg_async_session_begin(xraudio_thread_state_t *state, void *msg) {
          } else {
             state->params.hal_input_obj = opened;
          }
-      } else
-      #endif
-      {
-         if(state->params.hal_input_obj != NULL) {
-            state->params.hal_plugin->input_close(state->params.hal_input_obj);
-            state->params.hal_input_obj = NULL;
-         }
-         state->params.hal_input_obj = state->params.hal_plugin->input_open(state->params.hal_obj, begin->source, begin->format, &configuration);
       }
+   } else
+   #endif
+   if(!xraudio_devices_input_external_is_valid(begin->source)) {
+      XLOGD_ERROR("not a valid external device");
+   } else {
+      state->params.hal_plugin->input_open(state->params.hal_input_obj, begin->source, begin->format, &configuration);
    }
    
    state->record.fd = configuration.fd;

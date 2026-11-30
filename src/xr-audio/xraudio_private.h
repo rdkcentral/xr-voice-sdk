@@ -454,6 +454,10 @@ bool xraudio_devices_output_is_valid(xraudio_devices_output_t devices);
 
 bool xraudio_hal_msg_async_handler(void *msg);
 
+#ifdef USE_RDKE_HAL
+void xraudio_native_detect_prepare(xr_mq_t msgq);
+#endif
+
 xraudio_result_t xraudio_capture_file_delete_all(const char *dir_path);
 
 #ifdef __cplusplus

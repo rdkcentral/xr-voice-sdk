@@ -33,9 +33,7 @@
 #include "xraudio.h"
 #include "vsdk_private.h"
 #include "xraudio_private.h"
-#ifdef USE_RDKE_HAL
 #include "vsdk_ffv_adapter.h"
-#endif
 
 #define POLAR_ACTIVITY_PERIOD_IN_MSEC    (50)
 
@@ -424,7 +422,6 @@ xraudio_result_t xraudio_input_open(xraudio_input_object_t object, xraudio_devic
    int     fd          = -1;
 
    if(obj->kwd_enabled) {
-      XLOGD_INFO("Opening FFV HAL");
       xraudio_devices_input_t device_input_local = XRAUDIO_DEVICE_INPUT_LOCAL_GET(device);
       if(device_input_local != XRAUDIO_DEVICE_INPUT_NONE) {
 
@@ -1220,7 +1217,6 @@ xraudio_result_t xraudio_input_keyword_detect(xraudio_input_object_t object, key
    XRAUDIO_RECORD_MUTEX_LOCK();
 
    xraudio_input_session_t *session = &obj->sessions[XRAUDIO_INPUT_SESSION_GROUP_DEFAULT];
-XLOGD_INFO("keyword detect <%s> callback %p param %p", (synchronous) ? "sync" : "async", callback, param);
    #ifndef USE_RDKE_HAL
    // Ensure that the microphone is not already open
    if(session->state != XRAUDIO_INPUT_STATE_IDLING) {
@@ -1836,7 +1832,7 @@ bool xraudio_input_audio_hal_open(xraudio_input_obj_t *obj, xraudio_devices_inpu
    // Get the bit qty back from the hal object
    *pcm_bit_qty = configuration.pcm_bit_qty;
    *fd          = configuration.fd;
-   XLOGD_INFO("hal_input_obj %p fd %d pcm_bit_qty %u", obj->hal_input_obj, *fd, *pcm_bit_qty);
+   
    #ifdef INPUT_TIMING_DATA
    rdkx_timestamp_get(&obj->timing_data_input_open.end);
    #endif
