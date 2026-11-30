@@ -192,12 +192,10 @@ void xrsr_xraudio_keyword_callback(xraudio_devices_input_t source, const uuid_t 
       XLOGD_INFO("invalid object");
       return;
    }
-   #ifndef USE_RDKE_HAL
    if(!obj->detect_active) {
       XLOGD_INFO("ignore keyword detect event");
       return;
    }
-   #endif
    if(uuid != NULL) {
       uuid_copy(msg.uuid, *uuid);
    } else {
@@ -381,14 +379,12 @@ void xrsr_xraudio_device_granted(xrsr_xraudio_object_t object) {
    }
    #endif
 
-   #ifndef USE_RDKE_HAL
    if(!obj->detect_active) {
       XLOGD_INFO("don't start keyword detection");
       return;
    }
-   #endif
-   xrsr_xraudio_keyword_detect_start(obj);
 
+   xrsr_xraudio_keyword_detect_start(obj);
 }
 
 void xrsr_xraudio_device_close(xrsr_xraudio_object_t object) {
@@ -632,12 +628,10 @@ void xrsr_xraudio_keyword_detect_error(xrsr_xraudio_object_t object, xraudio_dev
       #endif
    }
 
-   #ifndef USE_RDKE_HAL
    // TODO Should the app determine what to do here?
    if(obj->detect_active) { // Start detector again
       xrsr_xraudio_keyword_detect_start(obj);
    }
-   #endif
 }
 
 bool xrsr_xraudio_stream_begin(xrsr_xraudio_object_t object, const char *stream_id, xraudio_devices_input_t source, bool user_initiated, xraudio_input_format_t *format_decoded, xraudio_dst_pipe_t dsts[], uint16_t stream_time_min, uint32_t keyword_begin, uint32_t keyword_duration, uint32_t frame_duration, bool low_latency, bool low_cpu_util, bool subsequent) {
