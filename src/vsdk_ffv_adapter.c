@@ -27,6 +27,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <poll.h>
+#include <time.h>
 #include <jansson.h>
 #include <pthread.h>
 
@@ -37,6 +38,7 @@
 #define VSDK_FFV_HAL_OBJ_MAGIC   (0x7668646f) // "vhdo"
 #define VSDK_FFV_INPUT_OBJ_MAGIC (0x7668696f) // "vhio"
 #define VSDK_FFV_KEYWORD_PREROLL_SAMPLES (4000)
+#define VSDK_FFV_READ_TIMEOUT_MS         (200) // Longest the audio thread waits for one frame of PCM
 
 typedef struct vsdk_ffv_input_obj vsdk_ffv_input_obj_t;
 
@@ -300,7 +302,7 @@ static void vsdk_ffv_on_keyword_detected_cb(void) {
    bool privacy_mode = active->privacy_mode;
    pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
    if(privacy_mode) {
-      XLOGD_WARN("Received keyword detection privacy mode. Does this HAL allow that?");
+      XLOGD_WARN("Received keyword detection in privacy mode, ignoring");
    } else if(power_mode != XRAUDIO_POWER_MODE_FULL) {
       XLOGD_INFO("Deferring FFV keyword session to Control Manager in power mode <%s>",
                  xraudio_power_mode_str(power_mode));
@@ -497,12 +499,7 @@ static xraudio_hal_obj_t vsdk_ffv_adapter_open(bool debug, xraudio_power_mode_t 
       XLOGD_WARN("FFVhal_setPowerMode failed");
    }
    if(ffv_api->set_privacy_state(obj->ffv_controller, privacy_mode) != EX_NONE) {
-      if(privacy_mode) { // Keep the HAL open so privacy can be set again, but do not report privacy as applied
-         XLOGD_ERROR("FFVhal_setPrivacyState failed, privacy is not enabled");
-         obj->privacy_mode = false;
-      } else {
-         XLOGD_WARN("FFVhal_setPrivacyState failed");
-      }
+      XLOGD_ERROR("FFVhal_setPrivacyState <%s> failed. Keeping the HAL open for privacy mode changes.", privacy_mode ? "ON" : "OFF");
    }
 
    pthread_mutex_lock(&g_vsdk_ffv_active_mutex);
@@ -532,14 +529,15 @@ static bool vsdk_ffv_adapter_power_mode(xraudio_hal_obj_t hal_obj, xraudio_power
 
    FFVhalPowerMode_t ffv_power_mode = vsdk_ffv_power_mode_from_xraudio(power_mode);
    bool result = (obj->ffv_api->set_power_mode(obj->ffv_controller, ffv_power_mode) == EX_NONE);
+   pthread_mutex_lock(&g_vsdk_ffv_session_mutex);
    if(result) {
-      pthread_mutex_lock(&g_vsdk_ffv_session_mutex);
       obj->power_mode = power_mode;
-      pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
    }
+   xraudio_power_mode_t current_power_mode = obj->power_mode;
+   pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
 
    // The keyword channel can only be open in standby or full power. Reopen it even if the change failed so detection keeps running in the previous mode.
-   FFVhalPowerMode_t current_mode = vsdk_ffv_power_mode_from_xraudio(obj->power_mode);
+   FFVhalPowerMode_t current_mode = vsdk_ffv_power_mode_from_xraudio(current_power_mode);
    if((input != NULL) && (input->fd < 0) && ((current_mode == STANDBY) || (current_mode == FULL_POWER)) && (obj->ffv_api->open_channel != NULL)) {
       FFVhalFileDescriptor fd = -1;
       if((obj->ffv_api->open_channel(obj->ffv_controller, input->channel_type, &fd) != EX_NONE) || (fd < 0)) {
@@ -747,10 +745,45 @@ static int32_t vsdk_ffv_adapter_input_read(xraudio_hal_input_obj_t input_obj, ui
    uint64_t stream_start_bytes = (uint64_t)obj->hal_obj->stream_start_sample * sizeof(int16_t);
    pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
 
-   uint32_t bytes_read = 0;
-   while(bytes_read < size) {
+   size_t bytes_read = 0;
+   size_t frame_size = size;
+   struct timespec deadline;
+   clock_gettime(CLOCK_MONOTONIC, &deadline);
+   deadline.tv_sec  += VSDK_FFV_READ_TIMEOUT_MS / 1000;
+   deadline.tv_nsec += (long)(VSDK_FFV_READ_TIMEOUT_MS % 1000) * 1000000L;
+   if(deadline.tv_nsec >= 1000000000L) {
+      deadline.tv_sec++;
+      deadline.tv_nsec -= 1000000000L;
+   }
+
+   while(bytes_read < frame_size) {
+      // Bound the wait so the audio thread can still service stop, power and privacy requests if the HAL stalls
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      long long remaining_ms = ((long long)(deadline.tv_sec - now.tv_sec) * 1000) + ((deadline.tv_nsec - now.tv_nsec) / 1000000L);
+      if(remaining_ms <= 0) {
+         XLOGD_ERROR("FFV audio pipe timed out after %zu of %u bytes", bytes_read, size);
+         return(-1);
+      }
+      struct pollfd pfd = { .fd = obj->fd, .events = POLLIN };
+      int poll_rc = poll(&pfd, 1, (int)remaining_ms);
+      if(poll_rc < 0) {
+         if(errno == EINTR) {
+            continue;
+         }
+         XLOGD_ERROR("FFV audio pipe poll failed: %s", strerror(errno));
+         return(-1);
+      }
+      if(poll_rc == 0) {
+         continue; // The deadline check above reports the timeout
+      }
+      if((pfd.revents & (POLLIN | POLLHUP)) == 0) {
+         XLOGD_ERROR("FFV audio pipe unavailable, poll events 0x%x", pfd.revents);
+         return(-1);
+      }
+
       // Read at most what is left of the frame, or what is left to skip before the stream start
-      size_t read_size = size - bytes_read;
+      size_t read_size = frame_size - bytes_read;
       bool skipping = (obj->bytes_read_total < stream_start_bytes);
       if(skipping) {
          uint64_t skip_left = stream_start_bytes - obj->bytes_read_total;
@@ -760,34 +793,19 @@ static int32_t vsdk_ffv_adapter_input_read(xraudio_hal_input_obj_t input_obj, ui
       }
       ssize_t rc = read(obj->fd, data + bytes_read, read_size);
       if(rc > 0) {
-         obj->bytes_read_total += (uint32_t)rc;
+         size_t received = ((size_t)rc > read_size) ? read_size : (size_t)rc;
+         obj->bytes_read_total += (uint64_t)received;
          if(!skipping) {
-            bytes_read += (uint32_t)rc;
+            bytes_read += received;
          }
          continue;
       }
       if(rc == 0) {
-         XLOGD_ERROR("FFV audio pipe closed after %u of %u bytes", bytes_read, size);
+         XLOGD_ERROR("FFV audio pipe closed after %zu of %u bytes", bytes_read, size);
          return(-1);
       }
-      if(errno == EINTR) {
+      if((errno == EINTR) || (errno == EAGAIN) || (errno == EWOULDBLOCK)) {
          continue;
-      }
-      if((errno == EAGAIN) || (errno == EWOULDBLOCK)) {
-         struct pollfd pfd = { .fd = obj->fd, .events = POLLIN };
-         int poll_rc;
-         do {
-            poll_rc = poll(&pfd, 1, -1);
-         } while((poll_rc < 0) && (errno == EINTR));
-         if((poll_rc > 0) && (pfd.revents & POLLIN)) {
-            continue;
-         }
-         if(poll_rc < 0) {
-            XLOGD_ERROR("FFV audio pipe poll failed: %s", strerror(errno));
-         } else {
-            XLOGD_ERROR("FFV audio pipe unavailable, poll events 0x%x", pfd.revents);
-         }
-         return(-1);
       }
       XLOGD_ERROR("FFV audio pipe read failed: %s", strerror(errno));
       return(-1);

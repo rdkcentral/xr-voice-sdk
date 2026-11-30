@@ -456,6 +456,7 @@ void xrsr_xraudio_keyword_detect_restart(xrsr_xraudio_object_t object) {
       return;
    }
 
+   #ifdef USE_RDKE_HAL
    // A rejected session is released by xraudio_stream_stop in xrsr_xraudio_keyword_detect_start, which also restarts the HAL
    if(!obj->session_rejected) {
       xraudio_result_t result = xraudio_keyword_detect_restart(obj->xraudio_obj);
@@ -463,6 +464,7 @@ void xrsr_xraudio_keyword_detect_restart(xrsr_xraudio_object_t object) {
          XLOGD_ERROR("xraudio_keyword_detect_restart <%s>", xraudio_result_str(result));
       }
    }
+   #endif
    xrsr_xraudio_keyword_detect_start(obj);
 }
 
