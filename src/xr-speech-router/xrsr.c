@@ -1968,7 +1968,7 @@ void xrsr_msg_session_begin(const xrsr_thread_params_t *params, xrsr_thread_stat
          XLOGD_ERROR("invalid selected channel <%u>", begin->detector_result.chan_selected);
       } else {
          memset(&detector_result, 0, sizeof(detector_result));
-         #ifndef USE_RDKE_HAL //I think we do want to provide this data
+         #ifndef USE_RDKE_HAL
          detector_result.score                = begin->detector_result.channels[begin->detector_result.chan_selected].score;
          detector_result.snr                  = begin->detector_result.channels[begin->detector_result.chan_selected].snr;
          detector_result.doa                  = begin->detector_result.channels[begin->detector_result.chan_selected].doa;
@@ -1993,7 +1993,7 @@ void xrsr_msg_session_begin(const xrsr_thread_params_t *params, xrsr_thread_stat
                XLOGD_INFO("chan <%u> score <%0.6f> snr <%0.4f> doa <%u> dynamic_gain <%f>", chan, chan_result->score, chan_result->snr, chan_result->doa, chan_result->dynamic_gain);
             }
          }
-         #endif 
+         #endif
       }
    }
    #endif

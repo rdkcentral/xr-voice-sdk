@@ -2225,8 +2225,8 @@ void xraudio_msg_async_session_begin(xraudio_thread_state_t *state, void *msg) {
       state->params.dga_plugin->update(state->record.obj_dga, &instance->dynamic_gain_pcm_bit_qty, hal_kwd_peak_power_aop_adjusted, &dynamic_gain);
       dynamic_gain -= state->record.input_aop_adjust_dB;
       detector_result.channels[state->record.keyword_detector.active_chan].dynamic_gain = dynamic_gain;
+      XLOGD_DEBUG("pcm bit qty in <%u> out <%u>", state->record.pcm_bit_qty, instance->dynamic_gain_pcm_bit_qty);
       #endif
-      //TODO fix this XLOGD_DEBUG("pcm bit qty in <%u> out <%u>", state->record.pcm_bit_qty, instance->dynamic_gain_pcm_bit_qty);
    }
 
    //xraudio_msg_record_start uses some data from state->record.keyword_detector and it's not in use now so let's borrow

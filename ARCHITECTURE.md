@@ -70,18 +70,20 @@ The **xr-voice-sdk** is engineered for delivering efficient voice interaction ca
 
 #### FFV HAL function table
 
-With `USE_RDKV_HAL`, the SDK loads `libxraudio-ffv-hal.so` and obtains
-`xraudio_hal_plugin_api_get()`, as provided by vsdk-xraudio-hal-llama.
-Without that define, it loads `/vendor/lib/libxr-ffv-hal.so`. It first checks
-for the existing xraudio getter, then resolves `xr_ffv_hal_plugin_func_get()`
-for the native FFV HAL supplied by xr-ffv-hal-sky-llama.
+By default the SDK loads `libxraudio-ffv-hal.so` and obtains
+`xraudio_hal_plugin_api_get()`, as provided by vsdk-xraudio-hal-llama, together
+with the separate KWD and ALG plugins.
 
-The native C ABI and its 16-entry function table are defined by the standalone
-`xr-ffv-hal-interface` package's `xr_ffv_hal_plugin.h` header. Both the middleware
-and vendor builds must stage version 1.x of that package in their own sysroots.
-Neither build requires the other component's headers or libraries. CMake resolves
-the package with `find_package(xr-ffv-hal-interface 1 CONFIG REQUIRED)`.
-The interface package owns header installation; neither consumer keeps a copy.
+When built with `-DUSE_RDKE_HAL=ON` (a CMake option, off by default), the SDK
+instead loads `/vendor/lib/libxr-ffv-hal.so` and resolves
+`xr_ffv_hal_plugin_func_get()` for the native FFV HAL supplied by
+xr-ffv-hal-sky-llama. The legacy xraudio getter is not supported in this
+configuration, and a library that does not export the native getter is rejected.
+
+The native C ABI and its 16-entry function table are defined by
+[xr_ffv_hal_plugin.h](src/xr-audio/xr_ffv_hal_plugin.h), a copy kept in this
+repository. It must match the version of the header the native HAL is built
+against.
 
 The SDK validates every native table entry before passing the table to
 [vsdk_ffv_adapter.c](src/vsdk_ffv_adapter.c), which exposes xraudio operations
@@ -100,7 +102,7 @@ timer. This preserves the HAL's leading and keyword audio during session setup.
 Reads accumulate a complete requested PCM frame,
 retry interrupted reads, and wait for readability if the pipe is nonblocking.
 The HAL owns both pipe descriptors and closes them through `close_channel`.
-The `USE_RDKV_HAL` session-start reopen behavior is unchanged.
+The session-start reopen behavior of the default (non `USE_RDKE_HAL`) build is unchanged.
 
 The adapter reads `wuw.sowuw` and `wuw.eowuw` from the HAL's keyword metadata.
 These are sample offsets from the start of the pipe audio. The native consumer's

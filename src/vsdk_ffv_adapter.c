@@ -3,7 +3,7 @@
 # If not stated otherwise in this file or this component's LICENSE
 # file the following copyright and licenses apply:
 #
-# Copyright 2019 RDK Management
+# Copyright 2026 RDK Management
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -40,9 +40,19 @@
 #define VSDK_FFV_KEYWORD_PREROLL_SAMPLES (4000)
 #define VSDK_FFV_READ_TIMEOUT_MS         (200) // Longest the audio thread waits for one frame of PCM
 
+typedef struct vsdk_ffv_hal_obj   vsdk_ffv_hal_obj_t;
 typedef struct vsdk_ffv_input_obj vsdk_ffv_input_obj_t;
 
-typedef struct {
+struct vsdk_ffv_input_obj {
+   uint32_t                 magic;
+   vsdk_ffv_hal_obj_t      *hal_obj;
+   FFVhalFileDescriptor     fd;
+   const char              *channel_type;
+   xraudio_devices_input_t  source;
+   uint64_t                 bytes_read_total;
+};
+
+struct vsdk_ffv_hal_obj {
    uint32_t                    magic;
    xr_ffv_hal_plugin_func_t   *ffv_api;
    FFVhalHandle                ffv_handle;
@@ -56,17 +66,14 @@ typedef struct {
    bool                       end_of_command_pending;
    bool                       end_of_command_timed_out;
    vsdk_ffv_input_obj_t      *keyword_input; // Open keyword input, so power mode changes can close and reopen its channel
-} vsdk_ffv_hal_obj_t;
-
-struct vsdk_ffv_input_obj {
-   uint32_t                 magic;
-   vsdk_ffv_hal_obj_t      *hal_obj;
-   FFVhalFileDescriptor     fd;
-   const char              *channel_type;
-   xraudio_devices_input_t  source;
-   uint64_t                 bytes_read_total;
+   // xraudio closes the input from the API thread while the audio thread can still be reading it, so the input object is
+   // owned by the HAL object and outlives input_close. A closed input has magic 0, which makes reads fail safely.
+   vsdk_ffv_input_obj_t        keyword_input_storage;
 };
 
+// Threading: input_read, power_mode, keyword_detector_reset and input_open for an existing input run on the xraudio main
+// thread. input_close runs on the API thread, so it only invalidates the input object and never frees it.
+// The HAL callbacks run on other threads and only use the fields guarded by g_vsdk_ffv_session_mutex.
 typedef struct {
    xr_ffv_hal_plugin_func_t *ffv_hal_interface_plugin;
    vsdk_ffv_hal_obj_t       *active_hal_obj;
@@ -119,6 +126,16 @@ static FFVhalPowerMode_t vsdk_ffv_power_mode_from_xraudio(xraudio_power_mode_t p
 
 static bool vsdk_ffv_source_is_local(xraudio_devices_input_t source) {
    return((XRAUDIO_DEVICE_INPUT_LOCAL_GET(source) != XRAUDIO_DEVICE_INPUT_NONE) || (source == XRAUDIO_DEVICE_INPUT_FF));
+}
+
+static void vsdk_ffv_read_deadline_set(struct timespec *deadline) {
+   clock_gettime(CLOCK_MONOTONIC, deadline);
+   deadline->tv_sec  += VSDK_FFV_READ_TIMEOUT_MS / 1000;
+   deadline->tv_nsec += (long)(VSDK_FFV_READ_TIMEOUT_MS % 1000) * 1000000L;
+   if(deadline->tv_nsec >= 1000000000L) {
+      deadline->tv_sec++;
+      deadline->tv_nsec -= 1000000000L;
+   }
 }
 
 static bool vsdk_ffv_emit_session_request(vsdk_ffv_hal_obj_t *obj) {
@@ -462,17 +479,13 @@ static xraudio_hal_obj_t vsdk_ffv_adapter_open(bool debug, xraudio_power_mode_t 
    obj->privacy_mode = privacy_mode;
    obj->source       = XRAUDIO_DEVICE_INPUT_SINGLE;
 
+   obj->ffv_handle = ffv_api->get_handle();
    if(obj->ffv_handle == NULL) {
-      XLOGD_INFO("There is no ffv_handle so get one");
-      obj->ffv_handle = ffv_api->get_handle();
-      if(obj->ffv_handle == NULL) {
-         XLOGD_ERROR("FFVhal_getService failed");
-         free(obj);
-         return(NULL);
-      }
+      XLOGD_ERROR("FFVhal_getService failed");
+      free(obj);
+      return(NULL);
    }
 
-   XLOGD_WARN("Registering state %p power mode %p hardware failed %p callbacks", vsdk_ffv_on_state_changed_cb, vsdk_ffv_on_entered_power_mode_cb, vsdk_ffv_on_hardware_failed_cb);
    if(ffv_api->register_event_listeners(obj->ffv_handle,
                                         vsdk_ffv_on_state_changed_cb,
                                         vsdk_ffv_on_entered_power_mode_cb,
@@ -670,6 +683,11 @@ static xraudio_hal_input_obj_t vsdk_ffv_adapter_input_open(xraudio_hal_obj_t hal
       return(NULL);
    }
 
+   if(obj->keyword_input_storage.magic == VSDK_FFV_INPUT_OBJ_MAGIC) {
+      XLOGD_ERROR("FFV keyword input is already open");
+      return(NULL);
+   }
+
    const char *channel = "KEYWORD";
    FFVhalFileDescriptor fd = -1;
    XLOGD_INFO("channel %s, device 0x%x", channel, device);
@@ -678,12 +696,8 @@ static xraudio_hal_input_obj_t vsdk_ffv_adapter_input_open(xraudio_hal_obj_t hal
       return(NULL);
    }
 
-   vsdk_ffv_input_obj_t *input = (vsdk_ffv_input_obj_t *)calloc(1, sizeof(*input));
-   if(input == NULL) {
-      (void)obj->ffv_api->close_channel(obj->ffv_controller, channel);
-      return(NULL);
-   }
-
+   vsdk_ffv_input_obj_t *input = &obj->keyword_input_storage;
+   memset(input, 0, sizeof(*input));
    input->magic       = VSDK_FFV_INPUT_OBJ_MAGIC;
    input->hal_obj     = obj;
    input->fd          = fd;
@@ -719,8 +733,7 @@ static void vsdk_ffv_adapter_input_close(xraudio_hal_input_obj_t input_obj) {
       XLOGD_ERROR("FFV HAL channel close API unavailable");
    }
 
-   obj->magic = 0;
-   free(obj);
+   obj->magic = 0; // the storage belongs to the HAL object and is released with it
 }
 
 //TODO: This function is currently unused and the value is returns is made up
@@ -748,16 +761,10 @@ static int32_t vsdk_ffv_adapter_input_read(xraudio_hal_input_obj_t input_obj, ui
    size_t bytes_read = 0;
    size_t frame_size = size;
    struct timespec deadline;
-   clock_gettime(CLOCK_MONOTONIC, &deadline);
-   deadline.tv_sec  += VSDK_FFV_READ_TIMEOUT_MS / 1000;
-   deadline.tv_nsec += (long)(VSDK_FFV_READ_TIMEOUT_MS % 1000) * 1000000L;
-   if(deadline.tv_nsec >= 1000000000L) {
-      deadline.tv_sec++;
-      deadline.tv_nsec -= 1000000000L;
-   }
+   vsdk_ffv_read_deadline_set(&deadline);
 
    while(bytes_read < frame_size) {
-      // Bound the wait so the audio thread can still service stop, power and privacy requests if the HAL stalls
+      // Bound the wait for data so the audio thread can still service stop, power and privacy requests if the HAL stalls
       struct timespec now;
       clock_gettime(CLOCK_MONOTONIC, &now);
       long long remaining_ms = ((long long)(deadline.tv_sec - now.tv_sec) * 1000) + ((deadline.tv_nsec - now.tv_nsec) / 1000000L);
@@ -795,6 +802,7 @@ static int32_t vsdk_ffv_adapter_input_read(xraudio_hal_input_obj_t input_obj, ui
       if(rc > 0) {
          size_t received = ((size_t)rc > read_size) ? read_size : (size_t)rc;
          obj->bytes_read_total += (uint64_t)received;
+         vsdk_ffv_read_deadline_set(&deadline); // The timeout is for a stalled pipe, not for skipping leading audio
          if(!skipping) {
             bytes_read += received;
          }

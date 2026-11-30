@@ -229,9 +229,7 @@ xraudio_input_object_t xraudio_input_object_create(xraudio_hal_obj_t hal_obj, ui
    obj->hal_input_obj            = NULL;
    obj->statistics               = (xraudio_input_statistics_t) { .frames_lost = 0 };
 
-   XLOGD_INFO("dsp_config is %p", dsp_config);
    if(dsp_config != NULL) {
-      obj->hal_plugin            = vsdk_hal_plugin_get();
       obj->dsp_config            = *dsp_config;
       #ifndef USE_RDKE_HAL
       obj->kwd_enabled           = (vsdk_kwd_plugin_get() == NULL) ? false : true;
@@ -265,7 +263,6 @@ xraudio_input_object_t xraudio_input_object_create(xraudio_hal_obj_t hal_obj, ui
             jeos_config = NULL;
          }
       }
-
       if(obj->ppr_plugin != NULL) {
          jppr_config = json_object_get(json_obj_input, JSON_OBJ_NAME_INPUT_PPR);
          if(NULL == jppr_config) {
@@ -1615,7 +1612,6 @@ void xraudio_input_dispatch_idle_stop(xraudio_input_obj_t *obj) {
    // Block until operation is complete
    sem_wait(&semaphore);
 }
-
 
 xraudio_result_t xraudio_input_dispatch_record(xraudio_input_obj_t *obj, xraudio_devices_input_t source, xraudio_input_format_t *format_decoded, bool subsequent, audio_in_callback_t callback, void *param) {
    bool synchronous = (callback == NULL) ? true : false;

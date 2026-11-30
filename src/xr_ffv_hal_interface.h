@@ -44,7 +44,6 @@ extern "C" {
 #include <jansson.h>
 #include "xraudio_version.h"
 #include "xraudio_common.h"
-//#include "xraudio_hal.h"
 #include <xr_ffv_hal_plugin.h>
 
 /// @}
@@ -87,56 +86,6 @@ typedef void (*xr_ffv_hal_hardware_failed_callback_t)(FFVhalFailureCode_t failur
 /// @brief xr ffv hal end-of-command callback
 /// @details The xr ffv hal end-of-command callback is used to inform the client of the end of a voice command on the KEYWORD channel.
 typedef void (*xr_ffv_hal_end_of_command_callback_t)(int32_t sampleOffset, bool timedOut);
-
-/// @}
-
-/// @addtogroup XR_FFV_HAL_FUNCTIONS
-/// @{
-/// @brief Function definitions
-/// @details The xr ffv hal client api provides functions to be called directly by the client.
-
-typedef void * xr_ffv_hal_obj_t;
-typedef void * xr_ffv_hal_input_obj_t;
-typedef void * xr_ffv_hal_output_obj_t;
-
-// Methods used by the xr ffv hal interface to access vendor layer xr ffv hal plugin library apis
-typedef struct {
-   FFVhal_getService_t               get_handle_plugin_api;
-   FFVhal_destroy_t                  destroy_plugin_api;
-   FFVhal_GetCapabilities_t          get_capabilities_plugin_api;
-   FFVhal_getState_t                 get_state_plugin_api;
-   FFVhal_getStatus_t                get_status_plugin_api;
-   FFVhal_getChannelStatus_t         get_channel_status_plugin_api;
-   FFVhal_getKeywordMetaData_t       get_keyword_meta_data_plugin_api;
-   FFVhal_setConfiguration_t         set_configuration_plugin_api;
-   FFVhal_registerEventListeners_t   register_event_listeners_plugin_api;
-   FFVhal_unregisterEventListeners_t unregister_event_listeners_plugin_api;
-   FFVhal_open_t                     open_plugin_api;
-   FFVhal_close_t                    close_plugin_api;
-   FFVhal_openChannel_t              open_channel_plugin_api;
-   FFVhal_closeChannel_t             close_channel_plugin_api;
-   FFVhal_setPrivacyState_t          set_privacy_state_plugin_api;
-   FFVhal_setPowerMode_t             set_power_mode_plugin_api;
-} xr_ffv_hal_plugin_api_t;
-
-/// @brief Get the xr ffv hal plugin functions
-/// @details Returns a pointer to the xr ffv hal plugin function table
-xr_ffv_hal_plugin_func_t *xr_ffv_hal_plugin_func_get(void);
-/// @brief Get the xr ffv hal plugin handle
-/// @details Returns an xr ffv hal plugin library handle
-void *xr_ffv_hal_plugin_handle_get(void);
-
-// Utility functions
-/// @brief Convert a status type to a string
-const char *xr_ffv_hal_status_str(FFVhalApiStatus_t status);
-/// @brief Convert a state type to a string
-const char *xr_ffv_hal_state_str(FFVhalState_t state);
-/// @brief Convert a power mode type to a string
-const char *xr_ffv_hal_power_mode_str(FFVhalPowerMode_t mode);
-/// @brief Convert a failure code type to a string
-const char *xr_ffv_hal_failure_code_str(FFVhalFailureCode_t failure_code);
-/// @brief Convert an xraudio power mode type to xr ffv hal power mode type
-FFVhalPowerMode_t xraudio_power_mode_xr_ffv_hal(xraudio_power_mode_t power_mode);
 
 /// @}
 

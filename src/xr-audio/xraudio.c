@@ -306,7 +306,9 @@ xraudio_result_t xraudio_available_devices_get(xraudio_object_t object, xraudio_
    }
 
    #ifdef USE_RDKE_HAL
-   obj->devices_input |= *inputs;
+   for(uint32_t i = 0; i < input_qty_max; i++) { // the HAL fills one array entry per input
+      obj->devices_input |= inputs[i];
+   }
    XLOGD_INFO("obtained additional input devices from HAL plugin: <%s>", xraudio_devices_input_str(obj->devices_input));
    #endif
 

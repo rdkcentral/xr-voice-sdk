@@ -146,6 +146,9 @@ void vsdk_term(void) {
 
    if(g_vsdk.hal_in_enabled || g_vsdk.hal_out_enabled) {
       XLOGD_INFO("unload FFV hal");
+      #ifdef USE_RDKE_HAL
+      vsdk_ffv_adapter_set_interface_plugin(NULL); // the function table lives in the library that is unloaded below
+      #endif
       if(g_vsdk.ffv_plugins.handle_ffv_hal != NULL && dlclose(g_vsdk.ffv_plugins.handle_ffv_hal) != 0) {
          const char *err = dlerror();
          XLOGD_ERROR("dlclose failed for FFV HAL <%s>", (err != NULL) ? err : "unknown error");
