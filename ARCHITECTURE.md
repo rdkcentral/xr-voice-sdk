@@ -107,10 +107,10 @@ The session-start reopen behavior of the default (non `USE_RDKE_HAL`) build is u
 The adapter reads `wuw.sowuw` and `wuw.eowuw` from the HAL's keyword metadata.
 These are sample offsets from the start of the pipe audio. The native consumer's
 endpoints are relative to the start of the delivered audio. The adapter discards
-`sowuw - 1600` leading samples
-so the output begins exactly 1600 samples (100 ms at 16 kHz) before the keyword.
-It reports `pre = 0`, `begin = 1600`, and `end = eowuw - (sowuw - 1600)`.
-Missing, malformed, out-of-range endpoints or fewer than 1600 available leading
+`sowuw - 4000` leading samples
+so the output begins exactly 4000 samples (250 ms at 16 kHz) before the keyword.
+It reports `pre = 0`, `begin = 4000`, and `end = eowuw - (sowuw - 4000)`.
+Missing, malformed, out-of-range endpoints or fewer than 4000 available leading
 samples are logged and reported as invalid session parameters.
 
 The HAL's end-of-command callback records the final sample offset and timeout

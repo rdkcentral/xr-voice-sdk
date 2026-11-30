@@ -362,21 +362,18 @@ void xrsr_xraudio_device_granted(xrsr_xraudio_object_t object) {
    obj->xraudio_state = XRSR_XRAUDIO_STATE_OPENED;
 
    #ifdef USE_RDKE_HAL
-   if(obj->xraudio_privacy_mode) {
-      // Reconcile the router cache with the HAL. The status query can fail at boot, in which case privacy
-      // stays enabled until a later query succeeds.
-      bool privacy_enabled = true;
-      if(!xrsr_xraudio_privacy_mode_get(obj, &privacy_enabled)) {
-         XLOGD_WARN("unable to confirm privacy mode, keeping it enabled");
-         obj->xraudio_privacy_mode = true;
-      } else if(!privacy_enabled) { // The HAL did not apply the request (the get updated the cache), so apply it again
-         XLOGD_WARN("HAL privacy mode not applied, retrying");
-         if(!xrsr_xraudio_privacy_mode_update(obj, true)) {
-            obj->xraudio_privacy_mode = true; // never allow microphone sessions while privacy is requested
-         }
-      }
-      XLOGD_INFO("privacy mode <%s>", obj->xraudio_privacy_mode ? "enabled" : "disabled");
-   }
+   /*
+    * AI wants to confirm that the HAL accepted the requested privacy state at open, then if privacy was
+    * requested then to try setting it again.
+    * I'm not sure this is a good idea. If setting privacy failed in open() would it succeed here?
+    * The application is the source of truth for privacy state. If we tell the HAL to mute and that fails,
+    * then xraudio is going to ignore keywords because local privacy state is on so the end result is
+    * privacy mode being enforced regardless of HAL success.
+    * If we tell the HAL to un-mute and that fails then voice simply will not work, that's not great.
+    * Let's get some testing done to find out if this new HAL can actually fail to set privacy mode during open
+    * 
+    */
+   XLOGD_INFO("privacy mode <%s>", obj->xraudio_privacy_mode ? "enabled" : "disabled");
    #endif
 
    if(!obj->detect_active) {
