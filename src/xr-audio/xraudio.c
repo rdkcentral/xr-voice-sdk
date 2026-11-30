@@ -1450,9 +1450,13 @@ xraudio_result_t xraudio_keyword_detect_restart(xraudio_object_t object) {
       msg.result      = &result;
       msg.release_session = true;
 
-      queue_msg_push(obj->msgq_main, (const char *)&msg, sizeof(msg));
-
-      sem_wait(&semaphore);
+      // Wait only if the request was queued, otherwise nothing would post the semaphore
+      if(!xr_mq_push(obj->msgq_main, (const char *)&msg, sizeof(msg))) {
+         XLOGD_ERROR("Unable to send message!");
+         result = XRAUDIO_RESULT_ERROR_INTERNAL;
+      } else {
+         sem_wait(&semaphore);
+      }
       sem_destroy(&semaphore);
    }
    XRAUDIO_API_MUTEX_UNLOCK();
