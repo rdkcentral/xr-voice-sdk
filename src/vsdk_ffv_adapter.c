@@ -37,8 +37,9 @@
 
 #define VSDK_FFV_HAL_OBJ_MAGIC   (0x7668646f) // "vhdo"
 #define VSDK_FFV_INPUT_OBJ_MAGIC (0x7668696f) // "vhio"
-#define VSDK_FFV_KEYWORD_PREROLL_SAMPLES (4000)
 #define VSDK_FFV_READ_TIMEOUT_MS         (200) // Longest the audio thread waits for one frame of PCM
+#define VSDK_FFV_DRAIN_CHUNK_BYTES       (4096)
+#define VSDK_FFV_DRAIN_MAX_BYTES         (10 * 16000 * sizeof(int16_t)) // Bounds a LIVE drain if the HAL keeps the pipe full
 
 typedef struct vsdk_ffv_hal_obj   vsdk_ffv_hal_obj_t;
 typedef struct vsdk_ffv_input_obj vsdk_ffv_input_obj_t;
@@ -61,7 +62,8 @@ struct vsdk_ffv_hal_obj {
    xraudio_power_mode_t        power_mode;
    bool                        privacy_mode;
    xraudio_devices_input_t     source;
-   uint32_t                   stream_start_sample;
+   uint32_t                   stream_start_sample;   // Sample of the keyword channel at which the delivered stream starts, 0 delivers all of it
+   bool                       stream_live_pending;   // Discard the audio already buffered in the pipe before the next frame
    int32_t                    end_of_command_sample;
    bool                       end_of_command_pending;
    bool                       end_of_command_timed_out;
@@ -126,6 +128,15 @@ static FFVhalPowerMode_t vsdk_ffv_power_mode_from_xraudio(xraudio_power_mode_t p
 
 static bool vsdk_ffv_source_is_local(xraudio_devices_input_t source) {
    return((XRAUDIO_DEVICE_INPUT_LOCAL_GET(source) != XRAUDIO_DEVICE_INPUT_NONE) || (source == XRAUDIO_DEVICE_INPUT_FF));
+}
+
+// Forgets the keyword and stream origin of the previous channel. Called when the keyword channel is reopened.
+static void vsdk_ffv_stream_state_reset(vsdk_ffv_hal_obj_t *obj) {
+   pthread_mutex_lock(&g_vsdk_ffv_session_mutex);
+   obj->stream_start_sample    = 0;
+   obj->stream_live_pending    = false;
+   obj->end_of_command_pending = false;
+   pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
 }
 
 static void vsdk_ffv_read_deadline_set(struct timespec *deadline) {
@@ -201,22 +212,13 @@ static bool vsdk_ffv_stream_params_get(vsdk_ffv_hal_obj_t *obj, xraudio_hal_stre
       json_decref(root);
       return(false);
    }
-   if(begin < VSDK_FFV_KEYWORD_PREROLL_SAMPLES) {
-      XLOGD_ERROR("FFV HAL keyword audio has fewer than %d leading samples",
-                 VSDK_FFV_KEYWORD_PREROLL_SAMPLES);
-      json_decref(root);
-      return(false);
-   }
-
    XLOGD_INFO("FFV keyword metadata begin %d end %d", (int)begin, (int)end);
-   uint32_t start_sample = (uint32_t)begin - VSDK_FFV_KEYWORD_PREROLL_SAMPLES;
-   pthread_mutex_lock(&g_vsdk_ffv_session_mutex);
-   obj->stream_start_sample = start_sample;
-   pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
 
+   // The HAL delivers its leading audio ahead of the keyword (ffv_leading_samples), so the whole pipe is streamed and the
+   // keyword is reported where the HAL says it is
    stream_params->kwd_pre   = 0;
-   stream_params->kwd_begin = VSDK_FFV_KEYWORD_PREROLL_SAMPLES;
-   stream_params->kwd_end   = (int32_t)end - (int32_t)start_sample;
+   stream_params->kwd_begin = (int32_t)begin;
+   stream_params->kwd_end   = (int32_t)end;
    stream_params->keyword_detector = "ffv-hal";
    stream_params->dsp_name = "ffv-hal";
    stream_params->dsp_kwd_gain = json_is_number(gain) ? json_number_value(gain) : 0;
@@ -559,10 +561,7 @@ static bool vsdk_ffv_adapter_power_mode(xraudio_hal_obj_t hal_obj, xraudio_power
       }
       input->fd = fd;
       input->bytes_read_total = 0;
-      pthread_mutex_lock(&g_vsdk_ffv_session_mutex);
-      obj->stream_start_sample = 0;
-      obj->end_of_command_pending = false;
-      pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
+      vsdk_ffv_stream_state_reset(obj);
       XLOGD_INFO("FFV keyword channel reopened after power mode change, fd %d", fd);
    }
    return(result);
@@ -602,6 +601,18 @@ static bool vsdk_ffv_adapter_privacy_mode_get(xraudio_hal_obj_t hal_obj, bool *e
    XLOGD_INFO("privacy mode enabled <%d>", *enabled);
 
    return(true);
+}
+
+// Called when the upper layers adopt a privacy state read from the HAL, so the state used to ignore keywords matches
+// the one they report. The open-time confirmation doesn't come through here, because it keeps the requested state.
+void vsdk_ffv_adapter_privacy_state_adopt(xraudio_hal_obj_t hal_obj, bool enabled) {
+   vsdk_ffv_hal_obj_t *obj = (vsdk_ffv_hal_obj_t *)hal_obj;
+   if((obj == NULL) || (obj->magic != VSDK_FFV_HAL_OBJ_MAGIC)) {
+      return;
+   }
+   pthread_mutex_lock(&g_vsdk_ffv_session_mutex);
+   obj->privacy_mode = enabled;
+   pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
 }
 
 static void vsdk_ffv_adapter_close(xraudio_hal_obj_t hal_obj) {
@@ -742,6 +753,30 @@ static uint32_t vsdk_ffv_adapter_input_buffer_size_get(xraudio_hal_input_obj_t o
    return(4096);
 }
 
+// Discards the audio the HAL has already buffered in the pipe, so a LIVE stream starts at the current point. The HAL can
+// still be writing a burst of buffered audio, so this is best effort and bounded.
+static void vsdk_ffv_input_drain(vsdk_ffv_input_obj_t *obj) {
+   uint8_t scratch[VSDK_FFV_DRAIN_CHUNK_BYTES];
+   uint64_t drained = 0;
+   while(drained < VSDK_FFV_DRAIN_MAX_BYTES) {
+      struct pollfd pfd = { .fd = obj->fd, .events = POLLIN };
+      int poll_rc = poll(&pfd, 1, 0);
+      if((poll_rc < 0) && (errno == EINTR)) {
+         continue;
+      }
+      if((poll_rc <= 0) || ((pfd.revents & POLLIN) == 0)) {
+         break;
+      }
+      ssize_t rc = read(obj->fd, scratch, sizeof(scratch));
+      if(rc <= 0) {
+         break; // a closed or failed pipe is reported by the read that follows
+      }
+      drained += (uint64_t)rc;
+      obj->bytes_read_total += (uint64_t)rc;
+   }
+   XLOGD_INFO("discarded %llu buffered bytes to start the stream live", (unsigned long long)drained);
+}
+
 static int32_t vsdk_ffv_adapter_input_read(xraudio_hal_input_obj_t input_obj, uint8_t *data, uint32_t size, xraudio_eos_event_t *eos_event) {
    vsdk_ffv_input_obj_t *obj = (vsdk_ffv_input_obj_t *)input_obj;
    if((obj == NULL) || (obj->magic != VSDK_FFV_INPUT_OBJ_MAGIC) || (obj->hal_obj == NULL) || (data == NULL) ||
@@ -756,7 +791,13 @@ static int32_t vsdk_ffv_adapter_input_read(xraudio_hal_input_obj_t input_obj, ui
 
    pthread_mutex_lock(&g_vsdk_ffv_session_mutex);
    uint64_t stream_start_bytes = (uint64_t)obj->hal_obj->stream_start_sample * sizeof(int16_t);
+   bool drain_pending = obj->hal_obj->stream_live_pending;
+   obj->hal_obj->stream_live_pending = false;
    pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
+
+   if(drain_pending) {
+      vsdk_ffv_input_drain(obj);
+   }
 
    size_t bytes_read = 0;
    size_t frame_size = size;
@@ -890,9 +931,30 @@ static bool vsdk_ffv_adapter_input_stream_params_get(xraudio_hal_input_obj_t obj
    return(vsdk_ffv_stream_params_get(input->hal_obj, stream_params));
 }
 
-static bool vsdk_ffv_adapter_input_stream_start_set(xraudio_hal_input_obj_t obj, uint32_t start_sample) {
-   (void)obj;
-   (void)start_sample;
+// Selects where the delivered stream starts. start_sample counts from the first sample delivered by default, the
+// coordinates of the stream params (the keyword begins at kwd_begin), so the caller can resolve an origin and offset
+// from those endpoints. VSDK_FFV_STREAM_START_LIVE discards the audio already buffered in the pipe instead. Runs on
+// the xraudio main thread when a record starts, before any read of the new stream.
+static bool vsdk_ffv_adapter_input_stream_start_set(xraudio_hal_input_obj_t input_obj, uint32_t start_sample) {
+   vsdk_ffv_input_obj_t *input = (vsdk_ffv_input_obj_t *)input_obj;
+   if((input == NULL) || (input->magic != VSDK_FFV_INPUT_OBJ_MAGIC) || (input->hal_obj == NULL)) {
+      XLOGD_ERROR("Invalid FFV input object");
+      return(false);
+   }
+   vsdk_ffv_hal_obj_t *hal = input->hal_obj;
+   bool live = (start_sample == VSDK_FFV_STREAM_START_LIVE);
+
+   pthread_mutex_lock(&g_vsdk_ffv_session_mutex);
+   if(!live) {
+      hal->stream_start_sample = start_sample;
+   } // else everything the HAL had already buffered is discarded and the audio that follows is streamed
+   hal->stream_live_pending = live;
+   pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
+
+   if(!live && ((uint64_t)start_sample * sizeof(int16_t) < input->bytes_read_total)) {
+      XLOGD_WARN("requested start sample %u was already read, streaming from the current point", start_sample);
+   }
+   XLOGD_INFO("stream start sample <%u> live <%s>", live ? 0 : start_sample, live ? "YES" : "NO");
    return(true);
 }
 
@@ -914,10 +976,7 @@ static bool vsdk_ffv_adapter_input_keyword_detector_reset(xraudio_hal_input_obj_
       obj->fd = -1;
    }
    obj->bytes_read_total = 0;
-   pthread_mutex_lock(&g_vsdk_ffv_session_mutex);
-   obj->hal_obj->stream_start_sample = 0;
-   obj->hal_obj->end_of_command_pending = false;
-   pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
+   vsdk_ffv_stream_state_reset(obj->hal_obj);
 
    FFVhalFileDescriptor fd = -1;
    if((api->open_channel(obj->hal_obj->ffv_controller, obj->channel_type, &fd) != EX_NONE) || (fd < 0)) {

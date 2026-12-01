@@ -2686,6 +2686,11 @@ xraudio_result_t xraudio_privacy_mode_get(xraudio_object_t object, xraudio_devic
       XLOGD_ERROR("unable to get mute state");
    } else {
       g_xraudio_process.privacy_mode = *enabled;
+      #ifdef USE_RDKE_HAL
+      if(obj->hal_plugin == vsdk_ffv_adapter_api_get()) { // keep the adapter's keyword gating in step with the adopted state
+         vsdk_ffv_adapter_privacy_state_adopt(g_xraudio_process.hal_obj, *enabled);
+      }
+      #endif
    }
 
    XRAUDIO_API_MUTEX_UNLOCK();

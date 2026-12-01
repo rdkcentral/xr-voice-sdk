@@ -1149,6 +1149,42 @@ void xraudio_msg_record_start(xraudio_thread_state_t *state, void *msg) {
    if(!external_src && state->params.hal_plugin == vsdk_ffv_adapter_api_get()) {
       state->record.devices_input = record->source;
       instance->use_hal_eos = true;
+
+      // Like the software path, only the first destination selects the origin. Any others receive the same audio.
+      uint32_t origin_index = 0;
+      for(uint32_t index = 0; index < XRAUDIO_FIFO_QTY_MAX; index++) {
+         if(record->fifo_audio_data[index] >= 0) {
+            origin_index = index;
+            break;
+         }
+      }
+      if(record->source != XRAUDIO_DEVICE_INPUT_MIC_TAP) {
+         // The HAL start is counted from the first sample delivered, where the keyword begins at endpoints.begin
+         const xraudio_kwd_endpoints_t *endpoints = &state->record.keyword_detector.result.endpoints;
+         xraudio_input_record_from_t from   = record->stream_from[origin_index];
+         int32_t                     offset = record->stream_begin_offset[origin_index];
+         int64_t                     start  = 0;
+         bool                        valid  = true;
+
+         switch(from) {
+            case XRAUDIO_INPUT_RECORD_FROM_BEGINNING:     { start = offset; break; }
+            // The HAL audio always begins with its leading audio before the keyword, as the llama HAL did, so KEYWORD_BEGIN starts at the first delivered sample
+            case XRAUDIO_INPUT_RECORD_FROM_KEYWORD_BEGIN: { start = (endpoints->valid ? (int64_t)endpoints->pre : 0) + offset; break; }
+            case XRAUDIO_INPUT_RECORD_FROM_KEYWORD_END:   { start = (endpoints->valid ? (int64_t)endpoints->end   : 0) + offset; break; }
+            case XRAUDIO_INPUT_RECORD_FROM_LIVE:          { start = VSDK_FFV_STREAM_START_LIVE; break; }
+            default:                                      { valid = false; break; }
+         }
+         if(from != XRAUDIO_INPUT_RECORD_FROM_LIVE) {
+            if(start < 0) { // earlier than the HAL delivers
+               start = 0;
+            } else if(start >= VSDK_FFV_STREAM_START_LIVE) {
+               start = VSDK_FFV_STREAM_START_LIVE - 1;
+            }
+         }
+         if(!valid || !state->params.hal_plugin->input_stream_start_set(state->params.hal_input_obj, (uint32_t)start)) {
+            XLOGD_ERROR("unable to set the stream start <%s> offset <%d>", xraudio_input_record_from_str(from), offset);
+         }
+      }
    }
    #endif
 

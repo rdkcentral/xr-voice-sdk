@@ -29,8 +29,12 @@
 extern "C" {
 #endif
 
+// start_sample passed to input_stream_start_set to start the stream at the live point
+#define VSDK_FFV_STREAM_START_LIVE (UINT32_MAX)
+
 void vsdk_ffv_adapter_set_interface_plugin(xr_ffv_hal_plugin_func_t *plugin);
 xraudio_hal_plugin_api_t *vsdk_ffv_adapter_api_get(void);
+void vsdk_ffv_adapter_privacy_state_adopt(xraudio_hal_obj_t hal_obj, bool enabled);
 
 #ifdef __cplusplus
 }
