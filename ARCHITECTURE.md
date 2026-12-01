@@ -105,13 +105,26 @@ The HAL owns both pipe descriptors and closes them through `close_channel`.
 The session-start reopen behavior of the default (non `USE_RDKE_HAL`) build is unchanged.
 
 The adapter reads `wuw.sowuw` and `wuw.eowuw` from the HAL's keyword metadata.
-These are sample offsets from the start of the pipe audio. The native consumer's
-endpoints are relative to the start of the delivered audio. The adapter discards
-`sowuw - 4000` leading samples
-so the output begins exactly 4000 samples (250 ms at 16 kHz) before the keyword.
-It reports `pre = 0`, `begin = 4000`, and `end = eowuw - (sowuw - 4000)`.
-Missing, malformed, out-of-range endpoints or fewer than 4000 available leading
-samples are logged and reported as invalid session parameters.
+These are sample offsets from the start of the pipe audio, which already begins
+with the HAL's leading audio (`ffv_leading_samples`, 4000 samples or 250 ms at
+16 kHz by default). The adapter streams all of it and reports `pre = 0`,
+`begin = sowuw` and `end = eowuw`. Missing, malformed or out-of-range endpoints
+are logged and reported as invalid session parameters.
+
+The stream origin requested by `xraudio_stream_to_pipe()` is applied when the
+record starts: `xraudio_msg_record_start` resolves the origin and offset to a
+start sample and passes it to the adapter's `input_stream_start_set`. Only the
+first destination selects the origin, as in the software path. Offsets are in
+samples, positive being later, and the start sample is counted from the first
+sample delivered, the coordinates of the reported keyword endpoints.
+`BEGINNING` starts at the offset, `KEYWORD_BEGIN` at the same first sample plus
+the offset (as with the llama HAL, the keyword origin keeps the leading audio)
+and `KEYWORD_END` at `end + offset`. A start before the delivered audio is clamped to its first
+sample, and a keyword origin without valid endpoints is taken from sample 0.
+`LIVE` passes `VSDK_FFV_STREAM_START_LIVE`, and the adapter then discards
+whatever the HAL has already buffered in the pipe (best effort, bounded to 10
+seconds of audio) before the first frame is delivered. The start is cleared
+whenever the channel is reopened, so it never carries over to the next stream.
 
 The HAL's end-of-command callback records the final sample offset and timeout
 status; it does not close the pipe while command audio is still buffered.
