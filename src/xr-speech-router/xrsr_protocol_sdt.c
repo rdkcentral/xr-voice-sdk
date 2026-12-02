@@ -35,10 +35,11 @@ static bool xrsr_sdt_queue_msg_out(xrsr_state_sdt_t *sdt, const char *msg, uint3
 static void xrsr_sdt_clear_msg_out(xrsr_state_sdt_t *sdt);
 
 // This function kicks off the session
-void xrsr_protocol_handler_sdt(xrsr_src_t src, bool retry, bool user_initiated, xraudio_input_format_t xraudio_format, xraudio_keyword_detector_result_t *detector_result, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util) {
+void xrsr_protocol_handler_sdt(xrsr_src_t src, uint8_t dst_index, bool retry, bool user_initiated, xraudio_input_format_t xraudio_format, xraudio_keyword_detector_result_t *detector_result, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util) {
    xrsr_queue_msg_session_begin_t msg;
    msg.header.type     = XRSR_QUEUE_MSG_TYPE_SESSION_BEGIN;
    msg.src             = src;
+   msg.dst_index       = dst_index;
    msg.retry           = retry;
    msg.user_initiated  = user_initiated;
    msg.input_format    = input_format;
@@ -200,6 +201,7 @@ bool xrsr_sdt_connect(xrsr_state_sdt_t *sdt, xrsr_url_parts_t *url_parts, xrsr_s
    sdt->on_close           = false;
    memset(&sdt->stats, 0, sizeof(sdt->stats));
    memset(&sdt->audio_stats, 0, sizeof(sdt->audio_stats));
+   sdt->stats.stream_end_reason = XRSR_STREAM_END_REASON_DID_NOT_BEGIN;
 
    if(!deferred) {
       xrsr_sdt_event(sdt, SM_EVENT_SESSION_BEGIN, false);
@@ -313,6 +315,7 @@ void xrsr_sdt_speech_stream_end(xrsr_state_sdt_t *sdt, xrsr_stream_end_reason_t 
    XLOGD_INFO("fd <%d> reason <%s>", sdt->audio_pipe_fd_read, xrsr_stream_end_reason_str(reason));
 
    xrsr_speech_stream_end(sdt->uuid, sdt->audio_src, sdt->dst_index, reason, detect_resume, &sdt->audio_stats);
+   sdt->stats.stream_end_reason = reason;
 
    if(sdt->audio_pipe_fd_read >= 0) {
       close(sdt->audio_pipe_fd_read);
@@ -323,7 +326,7 @@ void xrsr_sdt_speech_stream_end(xrsr_state_sdt_t *sdt, xrsr_stream_end_reason_t 
 void xrsr_sdt_speech_session_end(xrsr_state_sdt_t *sdt, xrsr_session_end_reason_t reason) {
    XLOGD_INFO("fd <%d> reason <%s>", sdt->audio_pipe_fd_read, xrsr_session_end_reason_str(reason));
 
-   sdt->stats.reason = reason;
+   sdt->stats.session_end_reason = reason;
 
    char uuid_str[37] = {'\0'};
    uuid_unparse_lower(sdt->uuid, uuid_str);
@@ -398,6 +401,8 @@ void xrsr_sdt_reset(xrsr_state_sdt_t *sdt) {
       sdt->detect_resume         = true;
       sdt->on_close              = false;
       sdt->retry_cnt             = 1;
+      memset(&sdt->stats, 0, sizeof(sdt->stats));
+      sdt->stats.stream_end_reason = XRSR_STREAM_END_REASON_DID_NOT_BEGIN;
       if(sdt->audio_pipe_fd_read > -1) {
          close(sdt->audio_pipe_fd_read);
          sdt->audio_pipe_fd_read = -1;

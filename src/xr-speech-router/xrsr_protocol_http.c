@@ -233,11 +233,12 @@ int _xrsr_http_timer_function(CURLM *multi, long timeout_ms, void *userp) {
 
 // END -- CURL callback functions
 
-void xrsr_protocol_handler_http(xrsr_src_t src, bool retry, bool user_initiated, xraudio_input_format_t xraudio_format, xraudio_keyword_detector_result_t *detector_result, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util) {
+void xrsr_protocol_handler_http(xrsr_src_t src, uint8_t dst_index, bool retry, bool user_initiated, xraudio_input_format_t xraudio_format, xraudio_keyword_detector_result_t *detector_result, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util) {
     // This function kicks off the session
     xrsr_queue_msg_session_begin_t msg;
     msg.header.type     = XRSR_QUEUE_MSG_TYPE_SESSION_BEGIN;
     msg.src             = src;
+    msg.dst_index       = dst_index;
     msg.retry           = retry;
     msg.user_initiated  = user_initiated;
     msg.input_format    = input_format;
@@ -757,8 +758,9 @@ void xrsr_http_reset(xrsr_state_http_t *http) {
         http->audio_src          = XRSR_SRC_INVALID;
         memset(&http->audio_stats, 0, sizeof(http->audio_stats));
         memset(&http->session_stats, 0, sizeof(http->session_stats));
+        http->session_stats.stream_end_reason = XRSR_STREAM_END_REASON_DID_NOT_BEGIN;
         http->detect_resume      = true;
-        http->session_stats.reason = XRSR_SESSION_END_REASON_EOS;
+        http->session_stats.session_end_reason = XRSR_SESSION_END_REASON_EOS;
         http->is_session_by_text   = false;
         http->is_session_by_file   = false;
     }
@@ -803,7 +805,7 @@ void St_Http_Disconnected(tStateEvent *pEvent, eStateAction eAction, BOOL *bGuar
             if(http->handlers.disconnected == NULL) {
                 XLOGD_INFO("disconnected handler not available");
             } else {
-                (*http->handlers.disconnected)(http->handlers.data, http->uuid, http->session_stats.reason, false, &http->detect_resume, &timestamp);
+                (*http->handlers.disconnected)(http->handlers.data, http->uuid, http->session_stats.session_end_reason, false, &http->detect_resume, &timestamp);
             }
             char uuid_str[37] = {'\0'};
             uuid_unparse_lower(http->uuid, uuid_str);
@@ -831,12 +833,14 @@ void St_Http_Buffering(tStateEvent *pEvent, eStateAction eAction, BOOL *bGuardRe
             switch(pEvent->mID) {
                 case SM_EVENT_EOS: {
                     xrsr_speech_stream_end(http->uuid, http->audio_src, http->dst_index, XRSR_STREAM_END_REASON_DID_NOT_BEGIN, http->detect_resume, &http->audio_stats);
-                    http->session_stats.reason = XRSR_SESSION_END_REASON_ERROR_AUDIO_DURATION;
+                    http->session_stats.session_end_reason = XRSR_SESSION_END_REASON_ERROR_AUDIO_DURATION;
+                    http->session_stats.stream_end_reason = XRSR_STREAM_END_REASON_DID_NOT_BEGIN;
                     break;
                 }
                 case SM_EVENT_TERMINATE: {
                     xrsr_speech_stream_end(http->uuid, http->audio_src, http->dst_index, XRSR_STREAM_END_REASON_DID_NOT_BEGIN, http->detect_resume, &http->audio_stats);
-                    http->session_stats.reason = XRSR_SESSION_END_REASON_TERMINATE;
+                    http->session_stats.session_end_reason = XRSR_SESSION_END_REASON_TERMINATE;
+                    http->session_stats.stream_end_reason = XRSR_STREAM_END_REASON_DID_NOT_BEGIN;
                     break;
                 }
                 default: {
@@ -872,7 +876,8 @@ void St_Http_Connecting(tStateEvent *pEvent, eStateAction eAction, BOOL *bGuardR
             switch(pEvent->mID) {
                 case SM_EVENT_DISCONNECTED: {
                     xrsr_speech_stream_end(http->uuid, http->audio_src, http->dst_index, XRSR_STREAM_END_REASON_DID_NOT_BEGIN, http->detect_resume, &http->audio_stats);
-                    http->session_stats.reason = XRSR_SESSION_END_REASON_ERROR_CONNECT_FAILURE;
+                    http->session_stats.session_end_reason = XRSR_SESSION_END_REASON_ERROR_CONNECT_FAILURE;
+                    http->session_stats.stream_end_reason = XRSR_STREAM_END_REASON_DID_NOT_BEGIN;
                     break;
                 }
                 case SM_EVENT_CONNECTED: {
@@ -916,11 +921,11 @@ void St_Http_Connected(tStateEvent *pEvent, eStateAction eAction, BOOL *bGuardRe
         case ACT_EXIT: {
             switch(pEvent->mID) {
                 case SM_EVENT_TIMEOUT: {
-                    http->session_stats.reason = XRSR_SESSION_END_REASON_ERROR_SESSION_TIMEOUT;
+                    http->session_stats.session_end_reason = XRSR_SESSION_END_REASON_ERROR_SESSION_TIMEOUT;
                     break;
                 }
                 case SM_EVENT_TERMINATE: {
-                    http->session_stats.reason = XRSR_SESSION_END_REASON_TERMINATE;
+                    http->session_stats.session_end_reason = XRSR_SESSION_END_REASON_TERMINATE;
                     break;
                 }
                 default: {
@@ -965,16 +970,19 @@ void St_Http_Streaming(tStateEvent *pEvent, eStateAction eAction, BOOL *bGuardRe
             switch(pEvent->mID) {
                 case SM_EVENT_TERMINATE: {
                     xrsr_speech_stream_end(http->uuid, http->audio_src, http->dst_index, XRSR_STREAM_END_REASON_DISCONNECT_LOCAL, http->detect_resume, &http->audio_stats);
-                    http->session_stats.reason = XRSR_SESSION_END_REASON_TERMINATE;
+                    http->session_stats.session_end_reason = XRSR_SESSION_END_REASON_TERMINATE;
+                    http->session_stats.stream_end_reason = XRSR_STREAM_END_REASON_DISCONNECT_LOCAL;
                     break;
                 }
                 case SM_EVENT_MSG_RECV: {
                     xrsr_speech_stream_end(http->uuid, http->audio_src, http->dst_index, XRSR_STREAM_END_REASON_DISCONNECT_REMOTE, http->detect_resume, &http->audio_stats);
-                    http->session_stats.reason = XRSR_SESSION_END_REASON_ERROR_CONNECT_FAILURE;
+                    http->session_stats.session_end_reason = XRSR_SESSION_END_REASON_ERROR_CONNECT_FAILURE;
+                    http->session_stats.stream_end_reason = XRSR_STREAM_END_REASON_DISCONNECT_REMOTE;
                     break;
                 }
                 case SM_EVENT_PIPE_EOS: {
                     xrsr_speech_stream_end(http->uuid, http->audio_src, http->dst_index, XRSR_STREAM_END_REASON_AUDIO_EOF, http->detect_resume, &http->audio_stats);
+                    http->session_stats.stream_end_reason = XRSR_STREAM_END_REASON_AUDIO_EOF;
                     break;
                 }
                 case SM_EVENT_TEXT_SESSION_SUCCESS: {
@@ -1009,16 +1017,19 @@ void St_Http_TextOnlySession(tStateEvent *pEvent, eStateAction eAction, BOOL *bG
             switch(pEvent->mID) {
                 case SM_EVENT_TERMINATE: {
                     xrsr_speech_stream_end(http->uuid, http->audio_src, http->dst_index, XRSR_STREAM_END_REASON_DISCONNECT_LOCAL, http->detect_resume, &http->audio_stats);
-                    http->session_stats.reason = XRSR_SESSION_END_REASON_TERMINATE;
+                    http->session_stats.session_end_reason = XRSR_SESSION_END_REASON_TERMINATE;
+                    http->session_stats.stream_end_reason = XRSR_STREAM_END_REASON_DISCONNECT_LOCAL;
                     break;
                 }
                 case SM_EVENT_MSG_RECV: {
                     xrsr_speech_stream_end(http->uuid, http->audio_src, http->dst_index, XRSR_STREAM_END_REASON_INVALID, http->detect_resume, &http->audio_stats);
-                    http->session_stats.reason = XRSR_SESSION_END_REASON_EOT;
+                    http->session_stats.session_end_reason = XRSR_SESSION_END_REASON_EOT;
+                    http->session_stats.stream_end_reason = XRSR_STREAM_END_REASON_INVALID;
                     break;
                 }
                 case SM_EVENT_PIPE_EOS: {
                     xrsr_speech_stream_end(http->uuid, http->audio_src, http->dst_index, XRSR_STREAM_END_REASON_AUDIO_EOF, http->detect_resume, &http->audio_stats);
+                    http->session_stats.stream_end_reason = XRSR_STREAM_END_REASON_AUDIO_EOF;
                     break;
                 }
                 default: {

@@ -81,12 +81,8 @@ typedef enum {
 
 typedef enum {
    XRSR_SESSION_GROUP_DEFAULT = 0, // Session index for regular voice sessions (PTT, FFV)
-   #ifdef MICROPHONE_TAP_ENABLED
    XRSR_SESSION_GROUP_MIC_TAP = 1, // Session index for microphone tap voice sessions
    XRSR_SESSION_GROUP_QTY     = 2
-   #else
-   XRSR_SESSION_GROUP_QTY     = 1
-   #endif
 } xrsr_session_group_t;
 
 typedef struct {
@@ -191,6 +187,7 @@ typedef struct {
 typedef struct {
    xrsr_queue_msg_header_t           header;
    xrsr_src_t                        src;
+   uint8_t                           dst_index;
    bool                              retry;
    bool                              user_initiated;
    xrsr_session_request_t            input_format;
@@ -293,7 +290,7 @@ typedef union {
 
 typedef void *xrsr_xraudio_object_t;
 
-typedef void (*xrsr_route_handler_t)(xrsr_src_t src, bool retry, bool user_initiated, xraudio_input_format_t xraudio_format, xraudio_keyword_detector_result_t *detector_result, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util);
+typedef void (*xrsr_route_handler_t)(xrsr_src_t src, uint8_t dst_index, bool retry, bool user_initiated, xraudio_input_format_t xraudio_format, xraudio_keyword_detector_result_t *detector_result, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util);
 typedef void (*xrsr_timer_handler_t)(void *data);
 
 
@@ -325,7 +322,7 @@ bool xrsr_speech_stream_end(const uuid_t uuid, xrsr_src_t src, uint32_t dst_inde
 void xrsr_session_stream_begin(const uuid_t uuid, const char *uuid_str, xrsr_src_t src, uint32_t dst_index);
 void xrsr_session_end(const uuid_t uuid, const char *uuid_str, xrsr_src_t src, uint32_t dst_index, xrsr_session_stats_t *stats);
 
-xrsr_xraudio_object_t xrsr_xraudio_create(xraudio_keyword_sensitivity_t keyword_sensitivity, xraudio_power_mode_t power_mode, bool privacy_mode, const json_t *json_obj_xraudio);
+xrsr_xraudio_object_t xrsr_xraudio_create(const xraudio_keyword_sensitivity_t *keyword_sensitivity, xraudio_power_mode_t power_mode, bool privacy_mode, const json_t *json_obj_xraudio);
 void xrsr_xraudio_destroy(xrsr_xraudio_object_t object);
 void xrsr_xraudio_internal_capture_params_set(xrsr_xraudio_object_t object, xraudio_internal_capture_params_t *params);
 void xrsr_xraudio_internal_capture_delete_files(xrsr_xraudio_object_t object, const char *dir_path);
@@ -341,7 +338,7 @@ void xrsr_xraudio_keyword_detect_error(xrsr_xraudio_object_t object, xraudio_dev
 bool xrsr_xraudio_stream_begin(xrsr_xraudio_object_t object, const char *stream_id, xraudio_devices_input_t source, bool user_initiated, xraudio_input_format_t *format_decoded, xraudio_dst_pipe_t dsts[], uint16_t stream_time_min, uint32_t keyword_begin, uint32_t keyword_duration, uint32_t frame_duration, bool low_latency, bool low_cpu_util, bool subsequent);
 bool xrsr_xraudio_stream_end(xrsr_xraudio_object_t object, xraudio_devices_input_t source, uint32_t dst_index, bool more_streams, bool detect_resume, xrsr_audio_stats_t *audio_stats);
 void xrsr_xraudio_stream_event_handler(xraudio_devices_input_t source, audio_in_callback_event_t event, xrsr_speech_event_t *speech_event);
-bool xrsr_xraudio_session_request(xrsr_xraudio_object_t object, xrsr_src_t src, xraudio_input_format_t xraudio_format, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util);
+bool xrsr_xraudio_session_request(xrsr_xraudio_object_t object, xrsr_src_t src, uint8_t dst_index, xraudio_input_format_t xraudio_format, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util);
 bool xrsr_xraudio_input_source_fd_set(xrsr_xraudio_object_t object, xrsr_src_t src, int fd, xrsr_audio_format_t format, xraudio_input_data_read_cb_t callback, void *user_data);
 void xrsr_xraudio_session_capture_start(xrsr_xraudio_object_t object, xrsr_audio_container_t container, const char *file_path, bool raw_mic_enable);
 void xrsr_xraudio_session_capture_stop(xrsr_xraudio_object_t object);
@@ -355,7 +352,7 @@ xraudio_input_format_t xrsr_xrsr_format_to_xraudio(xrsr_audio_format_t format);
 xrsr_src_t xrsr_xraudio_src_to_xrsr(xraudio_devices_input_t src);
 xraudio_devices_input_t xrsr_xrsr_src_to_xraudio(xrsr_src_t src);
 
-void xrsr_session_begin(xrsr_src_t src, bool user_initiated, xraudio_input_format_t xraudio_format, xraudio_keyword_detector_result_t *detector_result, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util);
+void xrsr_session_begin(xrsr_src_t src, uint8_t dst_index, bool user_initiated, xraudio_input_format_t xraudio_format, xraudio_keyword_detector_result_t *detector_result, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util);
 void xrsr_keyword_detect_error(xrsr_src_t src);
 bool xrsr_mask_pii(void);
 

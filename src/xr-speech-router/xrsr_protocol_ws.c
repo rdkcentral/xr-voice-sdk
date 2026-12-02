@@ -25,10 +25,12 @@
 #include <openssl/ssl.h>
 #include <openssl/pkcs12.h>
 #include <openssl/ocsp.h>
+#include <openssl/rand.h>
 #include "xrsr_private.h"
 #include "xrsr_protocol_ws_sm.h"
 
-#define XRSR_WS_CIPHER_LIST "AES256-SHA256:AES128-GCM-SHA256:AES128-SHA256"
+#define XRSR_WS_CIPHER_LIST     "AES256-SHA256:AES128-GCM-SHA256:AES128-SHA256"
+#define XRSR_WS_RETRY_COUNT_MAX (16)
 
 #define XRSR_HOSTNAME_VERIFY_POST_CHECK
 
@@ -73,10 +75,11 @@ static bool        xrsr_ws_ocsp_response_check(SSL *ssl, OCSP_RESPONSE *ocsp_res
 static int g_xrsr_ws_ex_data_index;
 
 // This function kicks off the session
-void xrsr_protocol_handler_ws(xrsr_src_t src, bool retry, bool user_initiated, xraudio_input_format_t xraudio_format, xraudio_keyword_detector_result_t *detector_result, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util) {
+void xrsr_protocol_handler_ws(xrsr_src_t src, uint8_t dst_index, bool retry, bool user_initiated, xraudio_input_format_t xraudio_format, xraudio_keyword_detector_result_t *detector_result, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util) {
    xrsr_queue_msg_session_begin_t msg;
    msg.header.type     = XRSR_QUEUE_MSG_TYPE_SESSION_BEGIN;
    msg.src             = src;
+   msg.dst_index       = dst_index;
    msg.retry           = retry;
    msg.user_initiated  = user_initiated;
    msg.xraudio_format  = xraudio_format;
@@ -131,8 +134,10 @@ bool xrsr_ws_init(xrsr_state_ws_t *ws, xrsr_ws_params_t *params) {
    ws->pending_msg   = NULL;
 
    sem_init(&ws->msg_out_semaphore, 0, 1);
+   sem_wait(&ws->msg_out_semaphore);
    ws->msg_out_count = 0;
    memset(ws->msg_out, 0, sizeof(ws->msg_out));
+   sem_post(&ws->msg_out_semaphore);
 
    xrsr_ws_update_dst_params(ws, params->dst_params);
    ws->timer_obj          = params->timer_obj;
@@ -352,7 +357,7 @@ void xrsr_ws_handle_fds(xrsr_state_ws_t *ws, fd_set *readfds, fd_set *writefds, 
             XLOGD_DEBUG("src <%s> read would block", xrsr_src_str(ws->audio_src));
             xrsr_ws_event(ws, SM_EVENT_AUDIO_ERROR, false);
          } else {
-            XLOGD_ERROR("src <%s> pipe read error <%s>", xrsr_src_str(ws->audio_src), strerror(errsv));
+            XLOGD_AUTOMATION_ERROR("src <%s> pipe read error <%s>", xrsr_src_str(ws->audio_src), strerror(errsv));
             xrsr_ws_event(ws, SM_EVENT_AUDIO_ERROR, false);
          }
       } else if(rc == 0) { // EOF
@@ -369,13 +374,13 @@ void xrsr_ws_handle_fds(xrsr_state_ws_t *ws, fd_set *readfds, fd_set *writefds, 
             ws->write_pending_bytes = true;
          } else if(rc == 0) { // no bytes sent (see errno indication)
             int errsv = errno;
-            XLOGD_ERROR("src <%s> websocket failure <%s>", xrsr_src_str(ws->audio_src), strerror(errsv));
+            XLOGD_AUTOMATION_ERROR("src <%s> websocket failure <%s>", xrsr_src_str(ws->audio_src), strerror(errsv));
             xrsr_ws_event(ws, SM_EVENT_WS_ERROR, false);
          } else if(rc < 0) { // failure found
-            XLOGD_ERROR("src <%s> websocket failure <%d>", xrsr_src_str(ws->audio_src), rc);
+            XLOGD_AUTOMATION_ERROR("src <%s> websocket failure <%d>", xrsr_src_str(ws->audio_src), rc);
             xrsr_ws_event(ws, SM_EVENT_WS_ERROR, false);
          } else if(rc != bytes_read) { // partial bytes sent
-            XLOGD_WARN("src <%s> websocket size mismatch req <%u> sent <%d>", xrsr_src_str(ws->audio_src), bytes_read, rc);
+            XLOGD_AUTOMATION_ERROR("src <%s> websocket size mismatch req <%u> sent <%d>", xrsr_src_str(ws->audio_src), bytes_read, rc);
             // Set flag to wait for socket write ready
             ws->write_pending_bytes = true;
             ws->audio_txd_bytes    += (uint32_t) rc;
@@ -384,7 +389,7 @@ void xrsr_ws_handle_fds(xrsr_state_ws_t *ws, fd_set *readfds, fd_set *writefds, 
          }
          if(!ws->audio_kwd_notified && (ws->audio_txd_bytes >= ws->audio_kwd_bytes)) {
             if(!xrsr_speech_stream_kwd(ws->uuid,  ws->audio_src, ws->dst_index)) {
-               XLOGD_ERROR("src <%s> xrsr_speech_stream_kwd failed", xrsr_src_str(ws->audio_src));
+               XLOGD_AUTOMATION_ERROR("src <%s> xrsr_speech_stream_kwd failed", xrsr_src_str(ws->audio_src));
             }
             ws->audio_kwd_notified = true;
          }
@@ -439,7 +444,7 @@ bool xrsr_ws_connect(xrsr_state_ws_t *ws, xrsr_url_parts_t *url_parts, xrsr_src_
       } while(*query_strs != NULL);
    }
 
-   XLOGD_INFO("src <%s> local host <%s> remote host <%s> port <%s> url <%s> deferred <%s> family <%s> retry period <%u> ms", xrsr_src_str(ws->audio_src), ws->local_host_name, url_parts->host, url_parts->port_str, xrsr_mask_pii() ? "***" : ws->url, (deferred) ? "YES" : "NO", xrsr_address_family_str(url_parts->family), ws->timeout_session);
+   XLOGD_AUTOMATION_INFO("src <%s> local host <%s> remote host <%s> port <%s> url <%s> deferred <%s> family <%s> retry period <%u> ms", xrsr_src_str(ws->audio_src), ws->local_host_name, url_parts->host, url_parts->port_str, xrsr_mask_pii() ? "***" : ws->url, (deferred) ? "YES" : "NO", xrsr_address_family_str(url_parts->family), ws->timeout_session);
 
    nopoll_conn_connect_timeout(ws->obj_ctx, ws->timeout_connect * 1000);  // wait no more than N milliseconds
 
@@ -453,6 +458,7 @@ bool xrsr_ws_connect(xrsr_state_ws_t *ws, xrsr_url_parts_t *url_parts, xrsr_src_
    ws->close_status       = -1;
    memset(&ws->stats, 0, sizeof(ws->stats));
    memset(&ws->audio_stats, 0, sizeof(ws->audio_stats));
+   ws->stats.stream_end_reason = XRSR_STREAM_END_REASON_DID_NOT_BEGIN;
 
    if(!deferred) {
       xrsr_ws_event(ws, SM_EVENT_SESSION_BEGIN, false);
@@ -638,7 +644,7 @@ int xrsr_ws_send_binary(xrsr_state_ws_t *ws, const uint8_t *buffer, uint32_t len
    int rc = nopoll_conn_send_binary(ws->obj_conn, (const char *)buffer, (long)length);
    if(rc <= 0) { // failure found
       int errsv = errno;
-      XLOGD_ERROR("src <%s> websocket failure <%d>, errno (%d) <%s>, setting ws->socket = -1;", xrsr_src_str(ws->audio_src), rc, errsv, strerror(errsv));
+      XLOGD_AUTOMATION_ERROR("src <%s> websocket failure <%d>, errno (%d) <%s>, setting ws->socket = -1;", xrsr_src_str(ws->audio_src), rc, errsv, strerror(errsv));
       ws->socket = -1;
    } else if(rc != length) { // partial bytes sent
       XLOGD_ERROR("src <%s> websocket size mismatch req <%u> sent <%d>", xrsr_src_str(ws->audio_src), length, rc);
@@ -714,12 +720,43 @@ void xrsr_ws_on_msg(xrsr_state_ws_t *ws, noPollConn *conn, noPollMsg *msg) {
    }
    nopoll_msg_unref(msg);
 
-  if((unsigned int)recv_event < XRSR_RECV_EVENT_NONE) {
-     ws->stream_end_reason  = (recv_event == XRSR_RECV_EVENT_EOS_SERVER ? XRSR_STREAM_END_REASON_AUDIO_EOF : XRSR_STREAM_END_REASON_DISCONNECT_REMOTE);
-     ws->session_end_reason = (recv_event == XRSR_RECV_EVENT_EOS_SERVER ? XRSR_SESSION_END_REASON_EOS      : XRSR_SESSION_END_REASON_ERROR_WS_SEND);
-     XLOGD_INFO("src <%s> recv_event %s", xrsr_src_str(ws->audio_src), xrsr_recv_event_str(recv_event));
-     xrsr_ws_event(ws, SM_EVENT_EOS_PIPE, true);
-  }
+   switch(recv_event) {
+      case XRSR_RECV_EVENT_EOS_SERVER: {
+         ws->stream_end_reason  = XRSR_STREAM_END_REASON_AUDIO_EOF;
+         ws->session_end_reason = XRSR_SESSION_END_REASON_EOS;
+         XLOGD_INFO("src <%s> recv_event %s", xrsr_src_str(ws->audio_src), xrsr_recv_event_str(recv_event));
+         xrsr_ws_event(ws, SM_EVENT_EOS_PIPE, true);
+         break;
+      }
+      case XRSR_RECV_EVENT_DISCONNECT_REMOTE: {
+         ws->stream_end_reason  = XRSR_STREAM_END_REASON_DISCONNECT_REMOTE;
+         ws->session_end_reason = XRSR_SESSION_END_REASON_ERROR_WS_SEND;
+         XLOGD_INFO("src <%s> recv_event %s", xrsr_src_str(ws->audio_src), xrsr_recv_event_str(recv_event));
+         // Close the connection
+         xrsr_ws_event(ws, SM_EVENT_APP_CLOSE, false);
+         break;
+      }
+      case XRSR_RECV_EVENT_TIMEOUT_SERVER: {
+         ws->stream_end_reason  = XRSR_STREAM_END_REASON_AUDIO_EOF;
+         ws->session_end_reason = XRSR_SESSION_END_REASON_EOS;
+         XLOGD_INFO("src <%s> recv_event %s", xrsr_src_str(ws->audio_src), xrsr_recv_event_str(recv_event));
+         // Close the connection
+         xrsr_ws_event(ws, SM_EVENT_APP_CLOSE, false);
+         break;
+      }
+      case XRSR_RECV_EVENT_USER_QUIT: {
+         ws->stream_end_reason  = XRSR_STREAM_END_REASON_AUDIO_EOF;
+         ws->session_end_reason = XRSR_SESSION_END_REASON_EOS;
+         XLOGD_INFO("src <%s> recv_event %s", xrsr_src_str(ws->audio_src), xrsr_recv_event_str(recv_event));
+         // Close the connection
+         xrsr_ws_event(ws, SM_EVENT_APP_CLOSE, false);
+         break;
+      }
+      case XRSR_RECV_EVENT_NONE:
+      case XRSR_RECV_EVENT_INVALID: {
+         break;
+      }
+   }
 }
 
 void xrsr_ws_on_close(noPollCtx *ctx, noPollConn *conn, noPollPtr user_data) {
@@ -740,6 +777,7 @@ void xrsr_ws_speech_stream_end(xrsr_state_ws_t *ws, xrsr_stream_end_reason_t rea
    XLOGD_INFO("src <%s> fd <%d> reason <%s>", xrsr_src_str(ws->audio_src), ws->audio_pipe_fd_read, xrsr_stream_end_reason_str(reason));
 
    xrsr_speech_stream_end(ws->uuid, ws->audio_src, ws->dst_index, reason, detect_resume, &ws->audio_stats);
+   ws->stats.stream_end_reason = reason;
 
    if(ws->audio_pipe_fd_read >= 0) {
       close(ws->audio_pipe_fd_read);
@@ -750,7 +788,8 @@ void xrsr_ws_speech_stream_end(xrsr_state_ws_t *ws, xrsr_stream_end_reason_t rea
 void xrsr_ws_speech_session_end(xrsr_state_ws_t *ws, xrsr_session_end_reason_t reason) {
    XLOGD_INFO("src <%s> fd <%d> reason <%s> close code <%d>", xrsr_src_str(ws->audio_src), ws->audio_pipe_fd_read, xrsr_session_end_reason_str(reason), ws->close_status);
 
-   ws->stats.reason = reason;
+   ws->stats.session_end_reason = reason;
+   ws->stats.ret_code_protocol = ws->close_status;
 
    char uuid_str[37] = {'\0'};
    uuid_unparse_lower(ws->uuid, uuid_str);
@@ -880,6 +919,8 @@ void xrsr_ws_reset(xrsr_state_ws_t *ws) {
          close(ws->audio_pipe_fd_read);
          ws->audio_pipe_fd_read = -1;
       }
+      memset(&ws->stats, 0, sizeof(ws->stats));
+      ws->stats.stream_end_reason = XRSR_STREAM_END_REASON_DID_NOT_BEGIN;
       xrsr_ws_clear_msg_out(ws);
    }
 }
@@ -950,6 +991,7 @@ void St_Ws_Disconnecting(tStateEvent *pEvent, eStateAction eAction, BOOL *bGuard
             // only call close if network is available
             XLOG_DEBUG("src <%s> nopoll ref count %d, should be 2...", xrsr_src_str(ws->audio_src), nopoll_conn_ref_count(ws->obj_conn));
             if(ws->on_close == false) {
+               ws->close_status = nopoll_conn_get_close_status(ws->obj_conn);
                nopoll_conn_close(ws->obj_conn);
             } else {
                XLOG_DEBUG("src <%s> server closed the connection", xrsr_src_str(ws->audio_src));
@@ -1410,10 +1452,19 @@ void St_Ws_Connection_Retry(tStateEvent *pEvent, eStateAction eAction, BOOL *bGu
          break;
       }
       case ACT_ENTER: {
-         ws->retry_cnt++;
+         if(ws->retry_cnt >= XRSR_WS_RETRY_COUNT_MAX) {
+            ws->retry_cnt = XRSR_WS_RETRY_COUNT_MAX;
+         } else {
+            ws->retry_cnt++;
+         }
          // Calculate retry delay
-         uint32_t slots = 1 << ws->retry_cnt;
-         uint32_t retry_delay_ms = ws->backoff_delay * (rand() % slots);
+         uint32_t slots = 1U << ws->retry_cnt;
+         uint32_t random_value;
+         if(RAND_bytes((unsigned char *)&random_value, sizeof(random_value)) != 1) {
+            XLOGD_ERROR("src <%s> unable to generate retry delay", xrsr_src_str(ws->audio_src));
+            random_value = 0;
+         }
+         uint32_t retry_delay_ms = ws->backoff_delay * (random_value % slots);
 
          XLOGD_INFO("src <%s> retry connection - delay <%u> ms", xrsr_src_str(ws->audio_src), retry_delay_ms);
 

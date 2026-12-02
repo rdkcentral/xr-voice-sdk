@@ -26,7 +26,6 @@
 #include <openssl/ssl.h>
 #include <uuid/uuid.h>
 #include <xr_timestamp.h>
-#include <xraudio_version.h>
 #include <jansson.h>
 
 /// @file xrsr.h
@@ -47,13 +46,12 @@
 /// @details The speech router provides macros for some parameters which may change in the future.  User applications should use
 /// these names to allow the application code to function correctly if the values change.
 
-#define XRSR_VERSION_QTY_MAX (2 + XRAUDIO_VERSION_QTY_MAX) ///< The quantity of version information structures.
-
 #define XRSR_SAT_TOKEN_LEN_MAX             (5120)  ///< Maximum length of the NULL-terminated SAT token string.
 #define XRSR_USER_AGENT_LEN_MAX            (256)   ///< Maximum length of the NULL-terminated user agent string.
 #define XRSR_SESSION_IP_LEN_MAX            (48)    ///< Maximum length of the NULL-terminated IP address string.
 
 #define XRSR_DST_QTY_MAX                   (1)     ///< Maximum quantity of destinations for a source
+#define XRSR_DST_INDEX_ALL                 (XRSR_DST_QTY_MAX) ///< This value indicates all destinations
 
 #define XRSR_SESSION_BY_TEXT_MAX_LENGTH    (128)   ///< Maximum text string length for text-only sessions
 #define XRSR_SESSION_AUDIO_FILE_MAX_LENGTH (256)   ///< Maximum string length for audio file name
@@ -204,9 +202,11 @@ typedef enum {
 
 typedef enum {
    XRSR_RECV_EVENT_EOS_SERVER        = 0,
-   XRSR_RECV_EVENT_DISCONNECT_REMOTE = 1,
-   XRSR_RECV_EVENT_NONE              = 2,
-   XRSR_RECV_EVENT_INVALID           = 3,
+   XRSR_RECV_EVENT_TIMEOUT_SERVER    = 1,
+   XRSR_RECV_EVENT_USER_QUIT         = 2,
+   XRSR_RECV_EVENT_DISCONNECT_REMOTE = 3,
+   XRSR_RECV_EVENT_NONE              = 4,
+   XRSR_RECV_EVENT_INVALID           = 5,
 } xrsr_recv_event_t;
 
 typedef enum {
@@ -223,15 +223,6 @@ typedef enum {
 /// @{
 /// @brief Structures
 /// @details The speech router provides structures for grouping of values.
-
-/// @brief XRSR version information structure
-/// @details The version information data structure returned by the xrsr_version() api.
-typedef struct {
-   const char *name;      ///< component's name
-   const char *version;   ///< component's version
-   const char *branch;    ///< component's branch name
-   const char *commit_id; ///< component's commit identifier
-} xrsr_version_info_t;
 
 typedef struct {
    const char *filename;
@@ -396,13 +387,17 @@ typedef struct {
 /// @brief XRSR session stats structure
 /// @details The session statistics data structure indicates the statistics for an audio session.
 typedef struct {
-   xrsr_session_end_reason_t reason;                             ///< Reason why the session ended
+   union {
+      xrsr_session_end_reason_t session_end_reason;              ///< Reason why the session ended (preferred usage)
+      xrsr_session_end_reason_t reason;                          ///< Reason why the session ended (maintained alias for compatibility)
+   };
    xrsr_ret_code_internal_t  ret_code_internal;                  ///< Internal return code (speech router)
    long                      ret_code_protocol;                  ///< Protocol return code (HTTP, WS, etc)
    long                      ret_code_library;                   ///< Library return code (curl, nopoll, etc)
    char                      server_ip[XRSR_SESSION_IP_LEN_MAX]; ///< NULL-terminated string indicating the server's IP address
    double                    time_connect;                       ///< Amount of time elapsed during server connection (in seconds)
    double                    time_dns;                           ///< Amount of time elapsed during DNS lookup (in seconds)
+   xrsr_stream_end_reason_t  stream_end_reason;                  ///< Reason why the stream ended
 } xrsr_session_stats_t;
 
 /// @brief XRSR stream stats structure
@@ -589,6 +584,14 @@ typedef struct {
    xrsr_dst_t dsts[XRSR_DST_QTY_MAX]; ///< Array of destinations for the route
 } xrsr_route_t;
 
+/// @brief XRSR configuration structure
+/// @details The configuration data structure indicates detailed information for the xrsr module.
+typedef struct {
+   bool local_mic;         ///< Platform has a local microphone
+   bool local_mic_tap;     ///< Platform has a local microphone tap
+   bool networked_standby; ///< Platform has networked standby capability
+} xrsr_config_t;
+
 /// @brief XRSR keyword configuration structure
 /// @details The keyword configuration data structure indicates detailed information for the keyword detector.
 typedef struct {
@@ -617,12 +620,11 @@ extern "C" {
 /// @brief Function definitions
 /// @details The speech router provides functions to be called directly by the user application.
 
-/// @brief Retrieve the XRSR version
-/// @details Retrieves the detailed version information for the XRSR component.
-/// @param[in]    version_info Pointer to an array of version information structures
-/// @param[inout] qty          Quantity of entries in the version_info array
-/// @return The function has no return value.
-void xrsr_version(xrsr_version_info_t *version_info, uint32_t *qty);
+/// @brief Get the XRSR configuration
+/// @details Given a xrsr_config_t pointer, gets configuration information
+/// @param[in] type xrsr_config_t pointer
+/// @return The function returns true if successful or false otherwise
+bool xrsr_config_get(xrsr_config_t *config);
 
 /// @brief Opens the speech router
 /// @details Opens the router and begins processing voice sessions.
@@ -631,7 +633,7 @@ void xrsr_version(xrsr_version_info_t *version_info, uint32_t *qty);
 /// @param[in] keyword_config Keyword configuration information or NULL if not specified.
 /// @param[in] capture_config Capture configuration information or NULL if not specified.
 /// @return The function returns true if successful or false otherwise.
-bool xrsr_open(const char *host_name, const xrsr_route_t routes[], const xrsr_keyword_config_t *keyword_config, const xrsr_capture_config_t *capture_config, xrsr_power_mode_t power_mode, bool privacy_mode, bool mask_pii, const json_t *json_obj_vsdk);
+bool xrsr_open(const char *host_name, const xrsr_route_t routes[], const xrsr_keyword_config_t *keyword_config, const xrsr_capture_config_t *capture_config, xrsr_power_mode_t power_mode, bool privacy_mode, bool mask_pii, json_t *json_obj_vsdk);
 
 /// @brief Sets the speech router host name
 /// @details Replaces the host name.
@@ -691,13 +693,14 @@ bool xrsr_route(const xrsr_route_t routes[]);
 /// @brief Requests a speech router session
 /// @details Requests to start a session manually by user pressing a button on the device or other means.
 /// @param[in] src Source type for the session
+/// @param[in] dst_index Destination index for the session. Valid destination-specific values are 0..(XRSR_DST_QTY_MAX - 1). XRSR_DST_INDEX_ALL is also accepted and requests the session for all destinations associated with the source.
 /// @param[in] output_format Audio output format for the session
 /// @param[in] input_format Input format for the session
 /// @param[in] uuid UUID for the session (optional)
 /// @param[in] low_latency Enables low latency mode if true, otherwise disables.
 /// @param[in] low_cpu_util Enables low cpu utilization mode if true, otherwise disables.
 /// @return The function returns true if successful or false otherwise.
-bool xrsr_session_request(xrsr_src_t src, xrsr_audio_format_t output_format, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util);
+bool xrsr_session_request(xrsr_src_t src, uint8_t dst_index, xrsr_audio_format_t output_format, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util);
 
 /// @brief Updates the file descriptor for a speech router session
 /// @details Requests to update the file descriptor for a session that has been granted, but does not have the source file descriptor yet.

@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -30,9 +31,12 @@
 #include <semaphore.h>
 #include <xr_mq.h>
 #include <pthread.h>
+#include <vsdk_private.h>
 #include <xrsr_private.h>
 #include <xraudio.h>
+#ifdef XRAUDIO_DECODE_OPUS
 #include <opus/opus.h>
+#endif
 
 typedef enum {
    XRSR_THREAD_MAIN = 0,
@@ -124,10 +128,10 @@ typedef struct {
 } xrsr_session_t;
 
 typedef struct {
-   bool                          opened;
-   xrsr_power_mode_t             power_mode;
-   bool                          privacy_mode;
-   bool                          mask_pii;
+   atomic_bool                   opened;
+   _Atomic(xrsr_power_mode_t)    power_mode;
+   atomic_bool                   privacy_mode;
+   atomic_bool                   mask_pii;
    xrsr_thread_info_t            threads[XRSR_THREAD_QTY];
    xrsr_route_int_t              routes[XRSR_SRC_INVALID];
    xrsr_xraudio_object_t         xrsr_xraudio_object;
@@ -141,6 +145,10 @@ typedef struct {
    #ifdef HTTP_ENABLED
    xrsr_http_json_config_t        http_json_config;
    #endif
+   
+   bool                           networked_standby;
+   bool                           local_mic;
+   bool                           local_mic_tap;
 } xrsr_global_t;
 
 static void xrsr_session_stream_kwd(const uuid_t uuid, const char *uuid_str, xrsr_src_t src, uint32_t dst_index);
@@ -150,7 +158,9 @@ static void xrsr_session_stream_end(const uuid_t uuid, const char *uuid_str, xrs
 static void xrsr_callback_session_config_in_http(const uuid_t uuid, xrsr_session_config_in_t *config_in);
 #endif
 
+#ifdef WS_ENABLED
 static void xrsr_callback_session_config_in_ws(const uuid_t uuid, xrsr_session_config_in_t *config_in);
+#endif
 
 typedef void (*xrsr_msg_handler_t)(const xrsr_thread_params_t *params, xrsr_thread_state_t *state, void *msg);
 
@@ -207,6 +217,7 @@ static const xrsr_msg_handler_t g_xrsr_msg_handlers[XRSR_QUEUE_MSG_TYPE_INVALID]
 };
 
 static xrsr_global_t g_xrsr;
+static pthread_mutex_t g_xrsr_open_close_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static bool xrsr_threads_init(bool is_prod);
 static void xrsr_threads_term(void);
@@ -217,100 +228,76 @@ static void xrsr_route_update(const char *host_name, const xrsr_route_t *route, 
 
 static xrsr_audio_format_t xrsr_audio_format_get(uint32_t formats_supported_dst, xraudio_input_format_t format_src);
 
-void xrsr_version(xrsr_version_info_t *version_info, uint32_t *qty) {
-   if(qty == NULL || *qty < XRSR_VERSION_QTY_MAX || version_info == NULL) {
-      return;
+static void xrsr_config_default(void);
+static void xrsr_config_apply(json_t *obj);
+
+bool xrsr_config_get(xrsr_config_t *config) {
+   if(config == NULL) {
+      return(false);
    }
-   uint32_t qty_avail = *qty;
 
-   xraudio_version_info_t xraudio_version_info[XRAUDIO_VERSION_QTY_MAX];
-   memset(xraudio_version_info, 0, sizeof(xraudio_version_info));
-
-   uint32_t qty_xraudio = qty_avail;
-   xraudio_version(xraudio_version_info, &qty_xraudio);
-
-   for(uint32_t index = 0; index < qty_xraudio; index++) {
-      xraudio_version_info_t *entry = &xraudio_version_info[index];
-      version_info->name      = entry->name;
-      version_info->version   = entry->version;
-      version_info->branch    = entry->branch;
-      version_info->commit_id = entry->commit_id;
-      version_info++;
-      qty_avail--;
+   if(vsdk_hal_in_enabled()) {
+      config->networked_standby = true;
+      config->local_mic         = true;
+      config->local_mic_tap     = true;
+   } else {
+      config->networked_standby = false;
+      config->local_mic         = false;
+      config->local_mic_tap     = false;
    }
-   *qty -= qty_avail;
+
+   return(true);
 }
 
-bool xrsr_open(const char *host_name, const xrsr_route_t routes[], const xrsr_keyword_config_t *keyword_config, const xrsr_capture_config_t *capture_config, xrsr_power_mode_t power_mode, bool privacy_mode, bool mask_pii, const json_t *json_obj_vsdk) {
-   json_t *json_obj_xraudio = NULL;
-   if(g_xrsr.opened) {
-      XLOGD_ERROR("already open");
-      return(false);
-   }
-   if(routes == NULL) {
-      XLOGD_ERROR("invalid parameter");
-      return(false);
-   }
-   if((uint32_t)power_mode >= XRSR_POWER_MODE_INVALID) {
-      XLOGD_ERROR("invalid power mode <%s>", xrsr_power_mode_str(power_mode));
-      return(false);
-   }
+void xrsr_config_default(void) {
+   #ifdef HTTP_ENABLED
+   memset(&g_xrsr.http_json_config, 0, sizeof(xrsr_http_json_config_t));
+   g_xrsr.http_json_config.debug = JSON_BOOL_VALUE_HTTP_DEBUG;
+   #endif
 
-   memset(g_xrsr.routes, 0, sizeof(g_xrsr.routes));
+   #ifdef WS_ENABLED
+   memset(&g_xrsr.ws_json_config_fpm, 0, sizeof(xrsr_ws_json_config_t));
+   memset(&g_xrsr.ws_json_config_lpm, 0, sizeof(xrsr_ws_json_config_t));
 
-   uint32_t index = 0;
-   do {
-      if(routes[index].src >= XRSR_SRC_INVALID) {
-         break;
-      }
-      XLOGD_INFO("%u: src <%s>", index, xrsr_src_str(routes[index].src));
+   g_xrsr.ws_json_config_fpm.val_debug                  = JSON_BOOL_VALUE_WS_DEBUG;
+   g_xrsr.ws_json_config_fpm.ptr_debug                  = &g_xrsr.ws_json_config_fpm.val_debug;
+   g_xrsr.ws_json_config_fpm.val_connect_check_interval = JSON_INT_VALUE_WS_FPM_CONNECT_CHECK_INTERVAL;
+   g_xrsr.ws_json_config_fpm.ptr_connect_check_interval = &g_xrsr.ws_json_config_fpm.val_connect_check_interval;
+   g_xrsr.ws_json_config_fpm.val_timeout_connect        = JSON_INT_VALUE_WS_FPM_TIMEOUT_CONNECT;
+   g_xrsr.ws_json_config_fpm.ptr_timeout_connect        = &g_xrsr.ws_json_config_fpm.val_timeout_connect;
+   g_xrsr.ws_json_config_fpm.val_timeout_inactivity     = JSON_INT_VALUE_WS_FPM_TIMEOUT_INACTIVITY;
+   g_xrsr.ws_json_config_fpm.ptr_timeout_inactivity     = &g_xrsr.ws_json_config_fpm.val_timeout_inactivity;
+   g_xrsr.ws_json_config_fpm.val_timeout_session        = JSON_INT_VALUE_WS_FPM_TIMEOUT_SESSION;
+   g_xrsr.ws_json_config_fpm.ptr_timeout_session        = &g_xrsr.ws_json_config_fpm.val_timeout_session;
+   g_xrsr.ws_json_config_fpm.val_ipv4_fallback          = JSON_BOOL_VALUE_WS_FPM_IPV4_FALLBACK;
+   g_xrsr.ws_json_config_fpm.ptr_ipv4_fallback          = &g_xrsr.ws_json_config_fpm.val_ipv4_fallback;
+   g_xrsr.ws_json_config_fpm.val_backoff_delay          = JSON_INT_VALUE_WS_FPM_BACKOFF_DELAY;
+   g_xrsr.ws_json_config_fpm.ptr_backoff_delay          = &g_xrsr.ws_json_config_fpm.val_backoff_delay;
 
-      if(routes[index].dst_qty < 1 || routes[index].dst_qty > XRSR_DST_QTY_MAX) {
-         XLOGD_ERROR("invalid dsts array");
-         break;
-      }
+   g_xrsr.ws_json_config_lpm.val_debug                  = JSON_BOOL_VALUE_WS_DEBUG;
+   g_xrsr.ws_json_config_lpm.ptr_debug                  = &g_xrsr.ws_json_config_lpm.val_debug;
+   g_xrsr.ws_json_config_lpm.val_connect_check_interval = JSON_INT_VALUE_WS_LPM_CONNECT_CHECK_INTERVAL;
+   g_xrsr.ws_json_config_lpm.ptr_connect_check_interval = &g_xrsr.ws_json_config_lpm.val_connect_check_interval;
+   g_xrsr.ws_json_config_lpm.val_timeout_connect        = JSON_INT_VALUE_WS_LPM_TIMEOUT_CONNECT;
+   g_xrsr.ws_json_config_lpm.ptr_timeout_connect        = &g_xrsr.ws_json_config_lpm.val_timeout_connect;
+   g_xrsr.ws_json_config_lpm.val_timeout_inactivity     = JSON_INT_VALUE_WS_LPM_TIMEOUT_INACTIVITY;
+   g_xrsr.ws_json_config_lpm.ptr_timeout_inactivity     = &g_xrsr.ws_json_config_lpm.val_timeout_inactivity;
+   g_xrsr.ws_json_config_lpm.val_timeout_session        = JSON_INT_VALUE_WS_LPM_TIMEOUT_SESSION;
+   g_xrsr.ws_json_config_lpm.ptr_timeout_session        = &g_xrsr.ws_json_config_lpm.val_timeout_session;
+   g_xrsr.ws_json_config_lpm.val_ipv4_fallback          = JSON_BOOL_VALUE_WS_LPM_IPV4_FALLBACK;
+   g_xrsr.ws_json_config_lpm.ptr_ipv4_fallback          = &g_xrsr.ws_json_config_lpm.val_ipv4_fallback;
+   g_xrsr.ws_json_config_lpm.val_backoff_delay          = JSON_INT_VALUE_WS_LPM_BACKOFF_DELAY;
+   g_xrsr.ws_json_config_lpm.ptr_backoff_delay          = &g_xrsr.ws_json_config_lpm.val_backoff_delay;
+   #endif
+}
 
-      for(uint32_t dst_index = 0; dst_index < routes[index].dst_qty; dst_index++) {
-         const xrsr_dst_t *dst = &routes[index].dsts[dst_index];
-         XLOGD_INFO("dst <%s>", dst->url);
-      }
-      index++;
-   } while(1);
-
-   // Create xraudio object
-   xraudio_keyword_sensitivity_t sensitivity = (keyword_config == NULL) ? XRAUDIO_INPUT_DEFAULT_KEYWORD_SENSITIVITY : (xraudio_keyword_sensitivity_t)keyword_config->sensitivity;
-
-   for(uint32_t group = 0; group < XRSR_SESSION_GROUP_QTY; group++) {
-      xrsr_session_t *session = &g_xrsr.sessions[group];
-      session->src                  = XRSR_SRC_INVALID;
-      session->xraudio_device_input = XRAUDIO_DEVICE_INPUT_NONE;
-      session->requested_more_audio = false;
-      session->stream_id            = 0;
-
-      for(index = 0; index < XRSR_DST_QTY_MAX; index++) {
-         session->pipe_fds_rd[index] = -1;
-      }
-   }
-
-   if(NULL == json_obj_vsdk) {
-      XLOGD_INFO("xraudio json object not found, using defaults");
-   } else {
-      json_obj_xraudio = json_object_get(json_obj_vsdk, JSON_OBJ_NAME_XRAUDIO);
-      if(NULL == json_obj_xraudio) {
-         XLOGD_INFO("xraudio json object not found, using defaults");
-      } else {
-         if(!json_is_object(json_obj_xraudio))  {
-            XLOGD_WARN("json_obj_xraudio is not object, using defaults");
-            json_obj_xraudio = NULL;
-         }
-      }
-   }
-
+void xrsr_config_apply(json_t *json_obj_in) {
    json_t *json_obj;
+
    #ifdef HTTP_ENABLED
    memset(&g_xrsr.http_json_config, 0, sizeof(xrsr_http_json_config_t));
 
-   json_t *json_obj_http  = json_object_get(json_obj_vsdk, JSON_OBJ_NAME_HTTP);
+   json_t *json_obj_http  = json_object_get(json_obj_in, JSON_OBJ_NAME_HTTP);
    if(NULL == json_obj_http || !json_is_object(json_obj_http)) {
       XLOGD_INFO("http json object not found, using defaults");
    } else {
@@ -326,7 +313,7 @@ bool xrsr_open(const char *host_name, const xrsr_route_t routes[], const xrsr_ke
    memset(&g_xrsr.ws_json_config_fpm, 0, sizeof(xrsr_ws_json_config_t));
    memset(&g_xrsr.ws_json_config_lpm, 0, sizeof(xrsr_ws_json_config_t));
 
-   json_t *json_obj_ws     = json_object_get(json_obj_vsdk, JSON_OBJ_NAME_WS);
+   json_t *json_obj_ws     = json_object_get(json_obj_in, JSON_OBJ_NAME_WS);
    if(NULL == json_obj_ws || !json_is_object(json_obj_ws)) {
       XLOGD_INFO("ws json object not found, using defaults");
    } else {
@@ -455,28 +442,160 @@ bool xrsr_open(const char *host_name, const xrsr_route_t routes[], const xrsr_ke
       }
       #endif
    }
+}
+
+bool xrsr_open(const char *host_name, const xrsr_route_t routes[], const xrsr_keyword_config_t *keyword_config, const xrsr_capture_config_t *capture_config, xrsr_power_mode_t power_mode, bool privacy_mode, bool mask_pii, json_t *json_obj_vsdk) {
+   json_t *json_obj_xraudio = NULL;
+   pthread_mutex_lock(&g_xrsr_open_close_mutex);
+   if(atomic_load(&g_xrsr.opened)) {
+      XLOGD_ERROR("already open");
+      pthread_mutex_unlock(&g_xrsr_open_close_mutex);
+      return(false);
+   }
+   if(routes == NULL) {
+      XLOGD_ERROR("invalid parameter");
+      pthread_mutex_unlock(&g_xrsr_open_close_mutex);
+      return(false);
+   }
+   if((uint32_t)power_mode >= XRSR_POWER_MODE_INVALID) {
+      XLOGD_ERROR("invalid power mode <%s>", xrsr_power_mode_str(power_mode));
+      pthread_mutex_unlock(&g_xrsr_open_close_mutex);
+      return(false);
+   }
+
+   memset(g_xrsr.routes, 0, sizeof(g_xrsr.routes));
+
+   uint32_t index = 0;
+   do {
+      if(routes[index].src >= XRSR_SRC_INVALID) {
+         break;
+      }
+      XLOGD_INFO("%u: src <%s>", index, xrsr_src_str(routes[index].src));
+
+      if(routes[index].dst_qty < 1 || routes[index].dst_qty > XRSR_DST_QTY_MAX) {
+         XLOGD_ERROR("invalid dsts array");
+         break;
+      }
+
+      for(uint32_t dst_index = 0; dst_index < routes[index].dst_qty; dst_index++) {
+         const xrsr_dst_t *dst = &routes[index].dsts[dst_index];
+         XLOGD_INFO("dst <%s>", dst->url);
+      }
+      index++;
+   } while(1);
+
+   // Create xraudio object
+   for(uint32_t group = 0; group < XRSR_SESSION_GROUP_QTY; group++) {
+      xrsr_session_t *session = &g_xrsr.sessions[group];
+      session->src                  = XRSR_SRC_INVALID;
+      session->xraudio_device_input = XRAUDIO_DEVICE_INPUT_NONE;
+      session->requested_more_audio = false;
+      session->stream_id            = 0;
+
+      for(index = 0; index < XRSR_DST_QTY_MAX; index++) {
+         session->pipe_fds_rd[index] = -1;
+      }
+   }
+
+   // Load default config, optional oem append and then append provided json values
+   xrsr_config_default();
+
+   const char *config_fn_oem = "/etc/vendor/input/vsdk_config.json";
+
+   bool oem_append = (access(config_fn_oem, F_OK) == 0) ? true : false;
+
+   json_t *json_obj_final = NULL;
+   if(!oem_append && NULL == json_obj_vsdk) {
+      XLOGD_INFO("Using default config");
+   } else { // Load default values and append with oem and/or provided json
+      json_error_t error;
+         
+      if(oem_append) {
+         json_obj_final = json_load_file(config_fn_oem, 0, &error);
+         if(json_obj_final == NULL) {
+            XLOGD_WARN("Failed to load OEM config file <%s>: %s", config_fn_oem, error.text);
+         } else {
+            XLOGD_INFO("Appending OEM config file <%s>", config_fn_oem);
+         }
+      }
+
+      if(NULL != json_obj_vsdk) {
+         if(json_obj_final == NULL) {
+            json_obj_final = json_obj_vsdk;
+            XLOGD_INFO("Loading VSDK config json object");
+         } else {
+            XLOGD_INFO("Appending VSDK config json object");
+            json_object_update(json_obj_final, json_obj_vsdk);
+         }
+      }
+
+      // Print the configuration since it was loaded from files
+      char *json_dump = json_dumps(json_obj_final, JSON_INDENT(3) | JSON_SORT_KEYS);
+      if(json_dump == NULL) {
+         XLOGD_ERROR("unable to dump JSON object");
+         json_decref(json_obj_final);
+         json_obj_final = NULL;
+         pthread_mutex_unlock(&g_xrsr_open_close_mutex);
+         return(false);
+      } else {
+         XLOGD_INFO_OPTS(XLOG_OPTS_DEFAULT, 20 * 1024, "Final configuration:\n%s", json_dump);
+         free(json_dump);
+      }
+   }
+   
+   if(json_obj_final != NULL) {
+      xrsr_config_apply(json_obj_final);
+
+      json_obj_xraudio = json_object_get(json_obj_final, JSON_OBJ_NAME_XRAUDIO);
+      if(NULL == json_obj_xraudio) {
+         XLOGD_INFO("xraudio json object not found, using defaults");
+      } else {
+         if(!json_is_object(json_obj_xraudio))  {
+            XLOGD_WARN("json_obj_xraudio is not object, using defaults");
+            json_obj_xraudio = NULL;
+         }
+      }
+   }
 
    xraudio_power_mode_t xraudio_power_mode;
 
    switch(power_mode) {
       case XRSR_POWER_MODE_FULL:
          xraudio_power_mode = XRAUDIO_POWER_MODE_FULL;
+         #ifdef WS_ENABLED
          g_xrsr.ws_json_config = &g_xrsr.ws_json_config_fpm;
+         #endif
          break;
       case XRSR_POWER_MODE_LOW:
          xraudio_power_mode = XRAUDIO_POWER_MODE_LOW;
+         #ifdef WS_ENABLED
          g_xrsr.ws_json_config = &g_xrsr.ws_json_config_lpm;
+         #endif
          break;
       case XRSR_POWER_MODE_SLEEP:
          xraudio_power_mode = XRAUDIO_POWER_MODE_SLEEP;
+         #ifdef WS_ENABLED
          g_xrsr.ws_json_config = &g_xrsr.ws_json_config_lpm;
+         #endif
          break;
       default:
          XLOGD_ERROR("Invalid power mode");
+         if(json_obj_final != NULL) {
+            json_decref(json_obj_final);
+            json_obj_final = NULL;
+         }
+         pthread_mutex_unlock(&g_xrsr_open_close_mutex);
          return(false);
    }
 
+   const xraudio_keyword_sensitivity_t *sensitivity = (keyword_config == NULL) ? NULL : &keyword_config->sensitivity;
+
    g_xrsr.xrsr_xraudio_object = xrsr_xraudio_create(sensitivity, xraudio_power_mode, privacy_mode, json_obj_xraudio);
+
+   if(json_obj_final != NULL) {
+      json_decref(json_obj_final);
+      json_obj_final = NULL;
+   }
 
    if(capture_config != NULL) {
       if(!xrsr_capture_config_apply(capture_config)) {
@@ -488,8 +607,13 @@ bool xrsr_open(const char *host_name, const xrsr_route_t routes[], const xrsr_ke
 
    if(!xrsr_threads_init(false)) {
       XLOGD_ERROR("thread init failed");
+      pthread_mutex_unlock(&g_xrsr_open_close_mutex);
       return(false);
    }
+
+   atomic_store(&g_xrsr.power_mode, power_mode);
+   atomic_store(&g_xrsr.privacy_mode, privacy_mode);
+   atomic_store(&g_xrsr.mask_pii, mask_pii);
 
    // Send the route information
    sem_t semaphore;
@@ -503,17 +627,27 @@ bool xrsr_open(const char *host_name, const xrsr_route_t routes[], const xrsr_ke
    xrsr_queue_msg_push(xrsr_msgq_fd_get(), (const char *)&msg, sizeof(msg));
    sem_wait(&semaphore);
    sem_destroy(&semaphore);
+   
+   if(!vsdk_hal_in_enabled()) {
+      g_xrsr.networked_standby = false;
+      g_xrsr.local_mic         = false;
+      g_xrsr.local_mic_tap     = false;
+   } else {
+      g_xrsr.networked_standby = true;
+      g_xrsr.local_mic         = true;
+      g_xrsr.local_mic_tap     = true;
+   }
 
-   g_xrsr.power_mode   = power_mode;
-   g_xrsr.privacy_mode = privacy_mode;
-   g_xrsr.mask_pii     = mask_pii;
-   g_xrsr.opened       = true;
+   atomic_store(&g_xrsr.opened, true);
+   pthread_mutex_unlock(&g_xrsr_open_close_mutex);
    return(true);
 }
 
 void xrsr_close(void) {
-   if(!g_xrsr.opened) {
+   pthread_mutex_lock(&g_xrsr_open_close_mutex);
+   if(!atomic_load(&g_xrsr.opened)) {
       XLOGD_ERROR("not opened");
+      pthread_mutex_unlock(&g_xrsr_open_close_mutex);
       return;
    }
    XLOGD_INFO("");
@@ -530,7 +664,8 @@ void xrsr_close(void) {
       g_xrsr.capture_dir_path = NULL;
    }
 
-   g_xrsr.opened = false;
+   atomic_store(&g_xrsr.opened, false);
+   pthread_mutex_unlock(&g_xrsr_open_close_mutex);
 }
 
 bool xrsr_threads_init(bool is_prod) {
@@ -777,7 +912,7 @@ void xrsr_route_update(const char *host_name, const xrsr_route_t *route, xrsr_th
             params.prot               = url_parts.prot;
             params.host_name          = host_name;
             params.timer_obj          = state->timer_obj;
-            params.dst_params         = &dst_int->dst_param_ptrs[g_xrsr.power_mode];
+            params.dst_params         = &dst_int->dst_param_ptrs[atomic_load(&g_xrsr.power_mode)];
 
             if(!xrsr_ws_init(&dst_int->conn_state.ws, &params)) {
                XLOGD_ERROR("ws init");
@@ -826,7 +961,7 @@ void xrsr_route_update(const char *host_name, const xrsr_route_t *route, xrsr_th
 }
 
 bool xrsr_route(const xrsr_route_t routes[]) {
-   if(!g_xrsr.opened) {
+   if(!atomic_load(&g_xrsr.opened)) {
       XLOGD_ERROR("not opened");
       return(false);
    }
@@ -873,7 +1008,7 @@ bool xrsr_route(const xrsr_route_t routes[]) {
 }
 
 bool xrsr_host_name_set(const char *host_name) {
-   if(!g_xrsr.opened) {
+   if(!atomic_load(&g_xrsr.opened)) {
       XLOGD_ERROR("not opened");
       return(false);
    }
@@ -895,7 +1030,7 @@ bool xrsr_host_name_set(const char *host_name) {
 }
 
 bool xrsr_keyword_config_set(const xrsr_keyword_config_t *keyword_config) {
-   if(!g_xrsr.opened) {
+   if(!atomic_load(&g_xrsr.opened)) {
       XLOGD_ERROR("not opened");
       return(false);
    }
@@ -921,7 +1056,7 @@ bool xrsr_keyword_config_set(const xrsr_keyword_config_t *keyword_config) {
 }
 
 bool xrsr_keyword_sensitivity_limits_get(float *sensitivity_min, float *sensitivity_max) {
-   if(!g_xrsr.opened) {
+   if(!atomic_load(&g_xrsr.opened)) {
       XLOGD_ERROR("not opened");
       return(false);
    }
@@ -950,7 +1085,7 @@ bool xrsr_keyword_sensitivity_limits_get(float *sensitivity_min, float *sensitiv
 }
 
 bool xrsr_capture_config_set(const xrsr_capture_config_t *capture_config) {
-   if(!g_xrsr.opened) {
+   if(!atomic_load(&g_xrsr.opened)) {
       XLOGD_ERROR("not opened");
       return(false);
    }
@@ -1011,7 +1146,7 @@ bool xrsr_capture_config_apply(const xrsr_capture_config_t *capture_config) {
 }
 
 bool xrsr_power_mode_set(xrsr_power_mode_t power_mode) {
-   if(!g_xrsr.opened) {
+   if(!atomic_load(&g_xrsr.opened)) {
       XLOGD_ERROR("not opened");
       return(false);
    }
@@ -1019,7 +1154,7 @@ bool xrsr_power_mode_set(xrsr_power_mode_t power_mode) {
       XLOGD_ERROR("invalid power mode <%s>", xrsr_power_mode_str(power_mode));
       return(false);
    }
-   if(g_xrsr.power_mode == power_mode) {
+   if(atomic_load(&g_xrsr.power_mode) == power_mode) {
       return(true);
    }
 
@@ -1039,7 +1174,7 @@ bool xrsr_power_mode_set(xrsr_power_mode_t power_mode) {
    sem_destroy(&semaphore);
 
    if(result) {
-      g_xrsr.power_mode = power_mode;
+      atomic_store(&g_xrsr.power_mode, power_mode);
 
       #ifdef WS_ENABLED
       g_xrsr.ws_json_config = (XRSR_POWER_MODE_LOW==power_mode) ? &g_xrsr.ws_json_config_lpm : &g_xrsr.ws_json_config_fpm;
@@ -1050,11 +1185,11 @@ bool xrsr_power_mode_set(xrsr_power_mode_t power_mode) {
 }
 
 bool xrsr_privacy_mode_set(bool enable) {
-   if(!g_xrsr.opened) {
+   if(!atomic_load(&g_xrsr.opened)) {
       XLOGD_ERROR("not opened");
       return(false);
    }
-   if(g_xrsr.privacy_mode == enable) {
+   if(atomic_load(&g_xrsr.privacy_mode) == enable) {
       XLOGD_WARN("already %s", enable ? "enabled" : "disabled");
       return(true);
    }
@@ -1075,14 +1210,14 @@ bool xrsr_privacy_mode_set(bool enable) {
    sem_destroy(&semaphore);
 
    if(result) {
-      g_xrsr.privacy_mode = enable;
+      atomic_store(&g_xrsr.privacy_mode, enable);
    }
 
    return(result);
 }
 
 bool xrsr_privacy_mode_get(bool *enabled) {
-   if(!g_xrsr.opened) {
+   if(!atomic_load(&g_xrsr.opened)) {
       XLOGD_ERROR("not opened");
       return(false);
    }
@@ -1106,29 +1241,29 @@ bool xrsr_privacy_mode_get(bool *enabled) {
    if(!result) {
       XLOGD_ERROR("failed to get privacy mode");
    } else {
-      g_xrsr.privacy_mode = *enabled;
+      atomic_store(&g_xrsr.privacy_mode, *enabled);
    }
 
    return(result);
 }
 
 bool xrsr_mask_pii_set(bool enable) {
-   if(!g_xrsr.opened) {
+   if(!atomic_load(&g_xrsr.opened)) {
       XLOGD_ERROR("not opened");
       return(false);
    }
-   if(g_xrsr.mask_pii == enable) {
+   if(atomic_load(&g_xrsr.mask_pii) == enable) {
       XLOGD_WARN("already %s", enable ? "enabled" : "disabled");
       return(true);
    }
 
-   g_xrsr.mask_pii = enable;
+   atomic_store(&g_xrsr.mask_pii, enable);
 
    return(true);
 }
 
 bool xrsr_mask_pii(void) {
-   return(g_xrsr.mask_pii);
+   return(atomic_load(&g_xrsr.mask_pii));
 }
 
 void *xrsr_thread_main(void *param) {
@@ -1215,7 +1350,7 @@ void *xrsr_thread_main(void *param) {
 
       errno = 0;
       if(timer_id >= 0) {
-         XLOGD_DEBUG("timer id <%d> timeout %d secs %d microsecs", timer_id, tv.tv_sec, tv.tv_usec);
+         XLOGD_DEBUG("timer id <%d> timeout %ld secs %ld microsecs", timer_id, (long)tv.tv_sec, (long)tv.tv_usec);
          if(tv.tv_sec == 0 && tv.tv_usec == 0) { // Process the expired timer instead of calling select().
             src = 0;
          } else {
@@ -1244,9 +1379,9 @@ void *xrsr_thread_main(void *param) {
          continue;
       }
       if(FD_ISSET(params.msgq_id, &rfds)) {
-         ssize_t bytes_read = xr_mq_pop(params.msgq_id, msg, sizeof(msg));
-         if(bytes_read <= 0) {
-            XLOGD_ERROR("mq_receive failed, rc <%d>", bytes_read);
+         size_t bytes_read = xr_mq_pop(params.msgq_id, msg, sizeof(msg));
+         if(bytes_read == 0) {
+            XLOGD_ERROR("mq_receive failed, rc <%zu>", bytes_read);
          } else {
             xrsr_queue_msg_header_t *header = (xrsr_queue_msg_header_t *)msg;
 
@@ -1394,13 +1529,13 @@ void xrsr_msg_route_update(const xrsr_thread_params_t *params, xrsr_thread_state
    }
 }
 
-bool xrsr_session_request(xrsr_src_t src, xrsr_audio_format_t output_format, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util) {
+bool xrsr_session_request(xrsr_src_t src,  uint8_t dst_index, xrsr_audio_format_t output_format, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util) {
    if(input_format.type >= XRSR_SESSION_REQUEST_TYPE_INVALID) {
       XLOGD_INFO("unsupported input format <%s>", xrsr_session_request_type_str(input_format.type));
       return(false);
    }
    xrsr_audio_format_type_t output_format_type = output_format.type;
-   xraudio_input_format_t xraudio_format;
+   xraudio_input_format_t xraudio_format = { 0 };
    xraudio_format.container     = XRAUDIO_CONTAINER_NONE;
    xraudio_format.encoding.type = (output_format_type == XRSR_AUDIO_FORMAT_PCM_RAW) ? XRAUDIO_ENCODING_PCM_RAW : (output_format_type == XRSR_AUDIO_FORMAT_OPUS) ? XRAUDIO_ENCODING_OPUS : XRAUDIO_ENCODING_PCM;
    xraudio_format.sample_rate   = XRAUDIO_INPUT_DEFAULT_SAMPLE_RATE;
@@ -1415,7 +1550,7 @@ bool xrsr_session_request(xrsr_src_t src, xrsr_audio_format_t output_format, xrs
       }
    }
 
-   return(xrsr_xraudio_session_request(g_xrsr.xrsr_xraudio_object, src, xraudio_format, input_format, uuid, low_latency, low_cpu_util));
+   return(xrsr_xraudio_session_request(g_xrsr.xrsr_xraudio_object, src, dst_index, xraudio_format, input_format, uuid, low_latency, low_cpu_util));
 }
 
 bool xrsr_session_audio_fd_set(xrsr_src_t src, int fd, xrsr_audio_format_t audio_format, xrsr_input_data_read_cb_t callback, void *user_data) {
@@ -1448,7 +1583,7 @@ bool xrsr_session_keyword_info_set(xrsr_src_t src, uint32_t keyword_begin, uint3
 }
 
 bool xrsr_session_capture_start(xrsr_audio_container_t container, const char *file_path, bool raw_mic_enable) {
-   if(!g_xrsr.opened) {
+   if(!atomic_load(&g_xrsr.opened)) {
       XLOGD_ERROR("not opened");
       return(false);
    }
@@ -1472,7 +1607,7 @@ bool xrsr_session_capture_start(xrsr_audio_container_t container, const char *fi
 }
 
 bool xrsr_session_capture_stop(void) {
-   if(!g_xrsr.opened) {
+   if(!atomic_load(&g_xrsr.opened)) {
       XLOGD_ERROR("not opened");
       return(false);
    }
@@ -1584,7 +1719,7 @@ void xrsr_msg_capture_config_update(const xrsr_thread_params_t *params, xrsr_thr
 void xrsr_msg_power_mode_update(const xrsr_thread_params_t *params, xrsr_thread_state_t *state, void *msg) {
    xrsr_queue_msg_power_mode_update_t *power_mode_update = (xrsr_queue_msg_power_mode_update_t *)msg;
 
-   XLOGD_INFO("power mode <%s>", xrsr_power_mode_str(power_mode_update->power_mode));
+   XLOGD_AUTOMATION_INFO("power mode <%s>", xrsr_power_mode_str(power_mode_update->power_mode));
 
    if(power_mode_update->power_mode != XRSR_POWER_MODE_FULL) { // Terminate active sessions
       for(uint32_t group = 0; group < XRSR_SESSION_GROUP_QTY; group++) {
@@ -1765,7 +1900,6 @@ void xrsr_msg_keyword_detect_error(const xrsr_thread_params_t *params, xrsr_thre
       xrsr_msg_session_terminate(params, state, &terminate);
    }
 
-   #ifdef MICROPHONE_TAP_ENABLED
    if(keyword_detected->source == XRSR_SRC_MICROPHONE && xrsr_is_source_active(XRSR_SRC_MICROPHONE_TAP)) { // Terminate active session on this source since an error occurred
       XLOGD_INFO("terminate source <%s>", xrsr_src_str(XRSR_SRC_MICROPHONE_TAP));
       xrsr_queue_msg_session_terminate_t terminate;
@@ -1774,7 +1908,6 @@ void xrsr_msg_keyword_detect_error(const xrsr_thread_params_t *params, xrsr_thre
       terminate.src         = XRSR_SRC_MICROPHONE_TAP;
       xrsr_msg_session_terminate(params, state, &terminate);
    }
-   #endif
 }
 
 void xrsr_msg_keyword_detect_sensitivity_limits_get(const xrsr_thread_params_t *params, xrsr_thread_state_t *state, void *msg) {
@@ -1827,6 +1960,7 @@ void xrsr_msg_session_begin(const xrsr_thread_params_t *params, xrsr_thread_stat
    }
    session->src                  = begin->src;
 
+   #if defined(HTTP_ENABLED) || defined(WS_ENABLED)
    xrsr_keyword_detector_result_t *detector_result_ptr = NULL;
    xrsr_keyword_detector_result_t  detector_result;
    if(begin->has_result) {
@@ -1857,12 +1991,27 @@ void xrsr_msg_session_begin(const xrsr_thread_params_t *params, xrsr_thread_stat
          }
       }
    }
+   #endif
 
+   #if defined(HTTP_ENABLED) || defined(WS_ENABLED) || defined(SDT_ENABLED)
    const char *transcription_in = (begin->transcription_in[0] == '\0') ? NULL : begin->transcription_in;
    const char *audio_file_in    = (begin->audio_file_in[0]    == '\0') ? NULL : begin->audio_file_in;
+   #endif
 
+   #if defined(WS_ENABLED) || defined(SDT_ENABLED)
    bool create_stream = true;
-   for(uint32_t dst_index = 0; dst_index < XRSR_DST_QTY_MAX; dst_index++) {
+   #endif
+
+   // Default to all destinations
+   uint8_t dst_index_begin = 0;
+   uint8_t dst_index_end   = XRSR_DST_QTY_MAX;
+   
+   if(begin->dst_index < XRSR_DST_QTY_MAX) { // A specific destination index is requested
+      dst_index_begin = begin->dst_index;
+      dst_index_end   = begin->dst_index + 1;
+   }
+
+   for(uint8_t dst_index = dst_index_begin; dst_index < dst_index_end; dst_index++) {
       xrsr_dst_int_t *dst = &g_xrsr.routes[session->src].dsts[dst_index];
 
       if((uint32_t)session->src >= XRSR_SRC_INVALID) { // Source can be released by index 0
@@ -1900,7 +2049,7 @@ void xrsr_msg_session_begin(const xrsr_thread_params_t *params, xrsr_thread_stat
             session_config->user_initiated    = begin->user_initiated;
             session_config->cb_session_config = xrsr_callback_session_config_in_http;
 
-            XLOGD_INFO("src <%s(%u)> prot <%s> uuid <%s> format <%s>", xrsr_src_str(session->src), dst_index, xrsr_protocol_str(prot), uuid_str, xrsr_audio_format_str(session_config->format.type));
+            XLOGD_AUTOMATION_INFO("src <%s(%u)> prot <%s> uuid <%s> format <%s>", xrsr_src_str(session->src), dst_index, xrsr_protocol_str(prot), uuid_str, xrsr_audio_format_str(session_config->format.type));
 
             // Set the handlers based on source
             http->handlers       = dst->handlers;
@@ -1969,7 +2118,7 @@ void xrsr_msg_session_begin(const xrsr_thread_params_t *params, xrsr_thread_stat
                session_config->user_initiated    = begin->user_initiated;
                session_config->cb_session_config = xrsr_callback_session_config_in_ws;
 
-               XLOGD_INFO("src <%s(%u)> prot <%s> uuid <%s> format <%s>", xrsr_src_str(session->src), dst_index, xrsr_protocol_str(prot), uuid_str, xrsr_audio_format_str(session_config->format.type));
+               XLOGD_AUTOMATION_INFO("src <%s(%u)> prot <%s> uuid <%s> format <%s>", xrsr_src_str(session->src), dst_index, xrsr_protocol_str(prot), uuid_str, xrsr_audio_format_str(session_config->format.type));
 
                // Set the handlers based on source
                ws->handlers       = dst->handlers;
@@ -2033,7 +2182,7 @@ void xrsr_msg_session_begin(const xrsr_thread_params_t *params, xrsr_thread_stat
                session_config->format            = xrsr_audio_format_get(dst->formats, begin->xraudio_format);
                session_config->cb_session_config = NULL;
 
-               XLOGD_INFO("src <%s(%u)> prot <%s> uuid <%s> format <%s>", xrsr_src_str(session->src), dst_index, xrsr_protocol_str(prot), uuid_str, xrsr_audio_format_str(session_config->format.type));
+               XLOGD_AUTOMATION_INFO("src <%s(%u)> prot <%s> uuid <%s> format <%s>", xrsr_src_str(session->src), dst_index, xrsr_protocol_str(prot), uuid_str, xrsr_audio_format_str(session_config->format.type));
 
                // Set the handlers based on source
                sdt->handlers       = dst->handlers;
@@ -2086,7 +2235,7 @@ void xrsr_msg_session_begin(const xrsr_thread_params_t *params, xrsr_thread_stat
 }
 
 #ifdef HTTP_ENABLED
-void xrsr_callback_session_config_in_http(const uuid_t uuid, xrsr_session_config_in_t *config_in) {
+static void xrsr_callback_session_config_in_http(const uuid_t uuid, xrsr_session_config_in_t *config_in) {
    xrsr_queue_msg_session_config_in_t msg;
 
    msg.header.type = XRSR_QUEUE_MSG_TYPE_SESSION_CONFIG_IN;
@@ -2123,7 +2272,7 @@ void xrsr_callback_session_config_in_http(const uuid_t uuid, xrsr_session_config
 #endif
 
 #ifdef WS_ENABLED
-void xrsr_callback_session_config_in_ws(const uuid_t uuid, xrsr_session_config_in_t *config_in) {
+static void xrsr_callback_session_config_in_ws(const uuid_t uuid, xrsr_session_config_in_t *config_in) {
    xrsr_queue_msg_session_config_in_t msg;
 
    msg.header.type = XRSR_QUEUE_MSG_TYPE_SESSION_CONFIG_IN;
@@ -2174,7 +2323,9 @@ void xrsr_msg_session_config_in(const xrsr_thread_params_t *params, xrsr_thread_
    xrsr_session_t *session = &g_xrsr.sessions[xrsr_source_to_group(config_in->src)];
 
    bool found_session = false;
+   #if defined(HTTP_ENABLED) || defined(WS_ENABLED)
    bool create_stream = true;
+   #endif
    for(uint32_t dst_index = 0; dst_index < XRSR_DST_QTY_MAX; dst_index++) {
       xrsr_dst_int_t *dst = &g_xrsr.routes[session->src].dsts[dst_index];
 
@@ -2537,7 +2688,9 @@ void xrsr_msg_session_audio_stream_start(const xrsr_thread_params_t *params, xrs
    }
 
    uint32_t index_src = src;
+   #ifdef WS_ENABLED
    bool create_stream = true;
+   #endif
    for(uint32_t index_dst = 0; index_dst < XRSR_DST_QTY_MAX; index_dst++) {
       xrsr_dst_int_t *dst = &g_xrsr.routes[index_src].dsts[index_dst];
 
@@ -2728,22 +2881,21 @@ void xrsr_send_stream_data(xrsr_src_t src, uint8_t *buffer, uint32_t size)
    }
 }
 
-void xrsr_session_begin(xrsr_src_t src, bool user_initiated, xraudio_input_format_t xraudio_format, xraudio_keyword_detector_result_t *detector_result, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util) {
+void xrsr_session_begin(xrsr_src_t src, uint8_t dst_index, bool user_initiated, xraudio_input_format_t xraudio_format, xraudio_keyword_detector_result_t *detector_result, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util) {
    if((uint32_t)src >= (uint32_t)XRSR_SRC_INVALID) {
       XLOGD_ERROR("invalid source <%s>", xrsr_src_str(src));
       return;
    }
-
-   // TODO Only the handler for dst index 0 is called.  Really this needs to be changed so that each protocol doesn't need to get called here.
-   for(uint32_t dst_index = 0; dst_index < 1; dst_index++) {
-      xrsr_dst_int_t *dst = &g_xrsr.routes[src].dsts[dst_index];
-
-      if(dst->handler == NULL) {
-         XLOGD_ERROR("no handler for source <%s> dst index <%u>", xrsr_src_str(src), dst_index);
-         return;
-      }
-      (*dst->handler)(src, false, user_initiated, xraudio_format, detector_result, input_format, uuid, low_latency, low_cpu_util);
+   if(dst_index >= XRSR_DST_QTY_MAX || g_xrsr.routes[src].dsts[dst_index].handler == NULL) {
+      XLOGD_ERROR("source <%s> invalid dst index <%u>", xrsr_src_str(src), dst_index);
+      return;
    }
+
+   // TODO Only the handler for the specified dst index is called.  May need to support simultaneous and/or chained destinations in the future.
+   
+   xrsr_dst_int_t *dst = &g_xrsr.routes[src].dsts[dst_index];
+
+   (*dst->handler)(src, dst_index, false, user_initiated, xraudio_format, detector_result, input_format, uuid, low_latency, low_cpu_util);
 }
 
 void xrsr_keyword_detect_error(xrsr_src_t src) {
@@ -2813,19 +2965,28 @@ bool xrsr_speech_stream_begin(const uuid_t uuid, xrsr_src_t src, uint32_t dst_in
       session->requested_more_audio = false;
       session->stream_id++;
 
-      // create pipe for each destination
+      // Default to all destinations
+      uint32_t dst_index_begin = 0;
+      uint32_t dst_index_end   = XRSR_DST_QTY_MAX;
+   
+      if(dst_index < XRSR_DST_QTY_MAX) { // A specific destination index is requested
+         dst_index_begin = dst_index;
+         dst_index_end   = dst_index + 1;
+      }
+      
+      // initialize the destination parameters
       for(uint32_t index = 0; index < XRSR_DST_QTY_MAX; index++) {
-         xrsr_dst_int_t *dst = &g_xrsr.routes[src].dsts[index];
+         session->pipe_size[index]   = -1;
+         session->pipe_fds_rd[index] = -1;
+         dsts[index].pipe            = -1;
+         dsts[index].from            = XRAUDIO_INPUT_RECORD_FROM_INVALID;
+         dsts[index].offset          = 0;
+         dsts[index].until           = XRAUDIO_INPUT_RECORD_UNTIL_INVALID;
+      }
 
-         if(dst->handler == NULL) {
-            session->pipe_size[index]   = -1;
-            session->pipe_fds_rd[index] = -1;
-            dsts[index].pipe            = -1;
-            dsts[index].from            = XRAUDIO_INPUT_RECORD_FROM_INVALID;
-            dsts[index].offset          = 0;
-            dsts[index].until           = XRAUDIO_INPUT_RECORD_UNTIL_INVALID;
-            break;
-         }
+      // create pipe for each destination
+      for(uint32_t index = dst_index_begin; index < dst_index_end; index++) {
+         xrsr_dst_int_t *dst = &g_xrsr.routes[src].dsts[index];
 
          int pipe_fds[2];
 
@@ -2956,8 +3117,12 @@ bool xrsr_speech_stream_begin(const uuid_t uuid, xrsr_src_t src, uint32_t dst_in
             // verify the audio format
             uint32_t data_length = 0;
             bool encoding_opus = (output_format.encoding.type == XRAUDIO_ENCODING_OPUS);
+
+            #ifdef XRAUDIO_DECODE_OPUS
             OpusDecoder *obj_opus = NULL;
+            #endif
             if(encoding_opus) {
+               #ifdef XRAUDIO_DECODE_OPUS
                int opus_error = 0;
                obj_opus = opus_decoder_create(16000, 1, &opus_error);
                if(obj_opus == NULL || opus_error != OPUS_OK) {
@@ -2974,6 +3139,10 @@ bool xrsr_speech_stream_begin(const uuid_t uuid, xrsr_src_t src, uint32_t dst_in
                      data_length = statbuf.st_size; // the full length of the file
                   }
                }
+               #else
+               XLOGD_ERROR("opus input is not supported in this build");
+               stream_begin_failure = true;
+               #endif
             } else {
                xraudio_output_format_t format;
                int32_t offset =  xraudio_container_header_parse_wave(fd, NULL, 0, &format, &data_length);
@@ -2981,7 +3150,7 @@ bool xrsr_speech_stream_begin(const uuid_t uuid, xrsr_src_t src, uint32_t dst_in
                   XLOGD_ERROR("failed to parse wave header <%s>", audio_file_in);
                   stream_begin_failure = true;
                } else if(format.channel_qty != 1 || format.sample_rate != 16000 || format.sample_size != 2 || format.encoding.type != XRAUDIO_ENCODING_PCM) {
-                  XLOGD_ERROR("unsupported wave file format - channel qty <%u> sample rate <%d> sample size <%u> encoding <%d>", format.channel_qty, format.sample_rate, format.sample_size, format.encoding);
+                  XLOGD_ERROR("unsupported wave file format - channel qty <%u> sample rate <%u> sample size <%u> encoding <%d>", (unsigned)format.channel_qty, (unsigned)format.sample_rate, (unsigned)format.sample_size, (int)format.encoding.type);
                   stream_begin_failure = true;
                } else if(data_length == 0) {
                   XLOGD_ERROR("zero length audio data <%s>", audio_file_in);
@@ -2995,7 +3164,7 @@ bool xrsr_speech_stream_begin(const uuid_t uuid, xrsr_src_t src, uint32_t dst_in
                // Ensure that the pipes are large enough to hold the entire audio data
                for(uint32_t index = 0; index < XRSR_DST_QTY_MAX; index++) {
                   xrsr_dst_int_t *dst = &g_xrsr.routes[src].dsts[index];
-                  if(dst->handler == NULL) {
+                  if(dst->handler == NULL || dsts[index].pipe < 0) {
                      continue;
                   }
                   if(data_length > session->pipe_size[index]) {
@@ -3011,6 +3180,7 @@ bool xrsr_speech_stream_begin(const uuid_t uuid, xrsr_src_t src, uint32_t dst_in
                      size_t chunk_size = 0;
 
                      if(encoding_opus) { // Process one packet at a time
+                        #ifdef XRAUDIO_DECODE_OPUS
                         uint8_t length_bytes[2] = { '\0' };
                         errno = 0;
                         int rc = read(fd, &length_bytes[0], 1); // Read opus self-delimiting header first byte
@@ -3036,6 +3206,12 @@ bool xrsr_speech_stream_begin(const uuid_t uuid, xrsr_src_t src, uint32_t dst_in
                            data_length--;
                         }
 
+                        if(opus_packet_size > sizeof(opus_packet_buf)) {
+                           XLOGD_ERROR("invalid opus packet size <%hu>", opus_packet_size);
+                           stream_begin_failure = true;
+                           break;
+                        }
+
                         if(opus_packet_size > 0) {
                            rc = read(fd, opus_packet_buf, opus_packet_size);
                            if(rc != opus_packet_size) {
@@ -3054,14 +3230,19 @@ bool xrsr_speech_stream_begin(const uuid_t uuid, xrsr_src_t src, uint32_t dst_in
                            break;
                         }
                         chunk_size = samples * sizeof(int16_t);
+                        #else
+                        XLOGD_ERROR("opus input is not supported in this build");
+                        stream_begin_failure = true;
+                        break;
+                        #endif
 
                      } else {
                         chunk_size = (data_length >= sizeof(buffer)) ? sizeof(buffer) : data_length;
                         errno = 0;
-                        int rc = read(fd, buffer, chunk_size);
-                        if(rc != chunk_size) {
+                        ssize_t rc = read(fd, buffer, chunk_size);
+                        if((size_t)rc != chunk_size) {
                            int errsv = errno;
-                           XLOGD_ERROR("failed to read wave data <%s> exp <%u> rxd <%d> <%s>", audio_file_in, chunk_size, rc, strerror(errsv));
+                           XLOGD_ERROR("failed to read wave data <%s> exp <%zu> rxd <%zd> <%s>", audio_file_in, chunk_size, rc, strerror(errsv));
                            stream_begin_failure = true;
                            break;
                         }
@@ -3072,14 +3253,14 @@ bool xrsr_speech_stream_begin(const uuid_t uuid, xrsr_src_t src, uint32_t dst_in
                      for(uint32_t index = 0; index < XRSR_DST_QTY_MAX; index++) {
                         xrsr_dst_int_t *dst = &g_xrsr.routes[src].dsts[index];
 
-                        if(dst->handler == NULL) {
+                        if(dst->handler == NULL || dsts[index].pipe < 0) {
                            continue;
                         }
                         errno = 0;
-                        int rc = write(dsts[index].pipe, buffer, chunk_size);
-                        if(rc != chunk_size) {
+                        ssize_t rc = write(dsts[index].pipe, buffer, chunk_size);
+                        if((size_t)rc != chunk_size) {
                            int errsv = errno;
-                           XLOGD_ERROR("failed to write wave data - exp <%u> rxd <%d> <%s>", chunk_size, rc, strerror(errsv));
+                           XLOGD_ERROR("failed to write wave data - exp <%zu> rxd <%zd> <%s>", chunk_size, rc, strerror(errsv));
                            stream_begin_failure = true;
                            data_length = 0; // to exit the while loop
                            break;
@@ -3092,7 +3273,7 @@ bool xrsr_speech_stream_begin(const uuid_t uuid, xrsr_src_t src, uint32_t dst_in
                for(uint32_t index = 0; index < XRSR_DST_QTY_MAX; index++) {
                   xrsr_dst_int_t *dst = &g_xrsr.routes[src].dsts[index];
 
-                  if(dst->handler == NULL) {
+                  if(dst->handler == NULL || dsts[index].pipe < 0) {
                      continue;
                   }
                   close(dsts[index].pipe);
@@ -3100,9 +3281,11 @@ bool xrsr_speech_stream_begin(const uuid_t uuid, xrsr_src_t src, uint32_t dst_in
                }
             }
             close(fd);
-            if(obj_opus == NULL) {
+            #ifdef XRAUDIO_DECODE_OPUS
+            if(obj_opus != NULL) {
                opus_decoder_destroy(obj_opus);
             }
+            #endif
          }
       }
 
@@ -3240,19 +3423,15 @@ bool xrsr_is_group_active(uint32_t group) {
 }
 
 uint32_t xrsr_source_to_group(xrsr_src_t src) {
-   #ifdef MICROPHONE_TAP_ENABLED
    if(src == XRSR_SRC_MICROPHONE_TAP) {
       return(1);
    }
-   #endif
    return(0);
 }
 
 bool xrsr_has_keyword_detector(xrsr_src_t src) {
-   #ifdef MICROPHONE_TAP_ENABLED
    if(src == XRSR_SRC_MICROPHONE_TAP) {
       return(false);
    }
-   #endif
    return(true);
 }

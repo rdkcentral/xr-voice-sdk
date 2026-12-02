@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <xrsr_private.h>
+#include <vsdk_private.h>
 #include <xraudio.h>
 
 #define XRSR_XRAUDIO_IDENTIFIER (0x93482578)
@@ -42,10 +43,12 @@ typedef struct {
    xrsr_xraudio_stream_t         xraudio_streams[XRSR_SESSION_GROUP_QTY];
    xraudio_power_mode_t          xraudio_power_mode;
    bool                          xraudio_privacy_mode;
+   bool                          allow_input_failure;
    xraudio_devices_input_t       device_input;
    xraudio_devices_output_t      device_output;
    bool                          detect_active;
    bool                          session_rejected;
+   bool                          default_sensitivity;
    xraudio_keyword_sensitivity_t keyword_sensitivity;
    xraudio_devices_input_t       available_inputs[XRAUDIO_INPUT_MAX_DEVICE_QTY];
    xraudio_devices_output_t      available_outputs[XRAUDIO_OUTPUT_MAX_DEVICE_QTY];
@@ -66,7 +69,7 @@ static __inline xrsr_session_group_t xrsr_xraudio_source_to_group(xraudio_device
 static xraudio_devices_input_t g_local_mic_full_power = XRAUDIO_DEVICE_INPUT_NONE;
 static xraudio_devices_input_t g_local_mic_low_power  = XRAUDIO_DEVICE_INPUT_NONE;
 
-xrsr_xraudio_object_t xrsr_xraudio_create(xraudio_keyword_sensitivity_t keyword_sensitivity, xraudio_power_mode_t power_mode, bool privacy_mode, const json_t *json_obj_xraudio) {
+xrsr_xraudio_object_t xrsr_xraudio_create(const xraudio_keyword_sensitivity_t *keyword_sensitivity, xraudio_power_mode_t power_mode, bool privacy_mode, const json_t *json_obj_xraudio) {
    xrsr_xraudio_obj_t *obj = (xrsr_xraudio_obj_t *)malloc(sizeof(xrsr_xraudio_obj_t));
 
    if(obj == NULL) {
@@ -86,11 +89,13 @@ xrsr_xraudio_object_t xrsr_xraudio_create(xraudio_keyword_sensitivity_t keyword_
    obj->xraudio_state        = XRSR_XRAUDIO_STATE_CREATED;
    obj->xraudio_power_mode   = power_mode;
    obj->xraudio_privacy_mode = privacy_mode;
+   obj->allow_input_failure  = vsdk_xraudio_allow_input_failure();
    obj->device_input         = XRAUDIO_DEVICE_INPUT_NONE;
    obj->device_output        = XRAUDIO_DEVICE_OUTPUT_NONE;
    obj->detect_active        = true;
    obj->session_rejected     = false;
-   obj->keyword_sensitivity  = keyword_sensitivity;
+   obj->default_sensitivity  = (keyword_sensitivity == NULL) ? true : false;
+   obj->keyword_sensitivity  = (keyword_sensitivity == NULL) ? XRAUDIO_INPUT_DEFAULT_KEYWORD_SENSITIVITY : *keyword_sensitivity;
    obj->xraudio_obj          = xraudio_object_create(json_obj_xraudio);
    if(obj->xraudio_obj == NULL) {
       XLOGD_ERROR("unable to create xraudio object");
@@ -178,7 +183,7 @@ void xrsr_xraudio_resource_notification(xraudio_resource_event_t event, void *pa
 #endif
 
 void xrsr_xraudio_keyword_callback(xraudio_devices_input_t source, const uuid_t *uuid, keyword_callback_event_t event, void *param, xraudio_keyword_detector_result_t *detector_result, xraudio_input_format_t format) {
-   xrsr_queue_msg_keyword_detected_t msg;
+   xrsr_queue_msg_keyword_detected_t msg = { 0 };
    xrsr_xraudio_obj_t *obj = (xrsr_xraudio_obj_t *)param;
    if(!xrsr_xraudio_object_is_valid(obj)) {
       XLOGD_INFO("invalid object");
@@ -328,24 +333,24 @@ void xrsr_xraudio_device_granted(xrsr_xraudio_object_t object) {
 
    xraudio_result_t result = XRAUDIO_RESULT_ERROR_INVALID;
 
-   #ifdef XRSR_ALLOW_INPUT_FAILURE
-   do {
-      result = xraudio_open(obj->xraudio_obj, obj->xraudio_power_mode, obj->xraudio_privacy_mode, obj->device_input, obj->device_output, &format);
+   if(obj->allow_input_failure) {
+      do {
+         result = xraudio_open(obj->xraudio_obj, obj->xraudio_power_mode, obj->xraudio_privacy_mode, obj->device_input, obj->device_output, &format);
 
-      if(XRAUDIO_RESULT_ERROR_MIC_OPEN == result) {
-         if(obj->xraudio_power_mode == XRAUDIO_POWER_MODE_FULL) {
-            obj->device_input &= ~g_local_mic_full_power;
-         } else {
-            obj->device_input &= ~g_local_mic_low_power;
+         if(XRAUDIO_RESULT_ERROR_MIC_OPEN == result) {
+            if(obj->xraudio_power_mode == XRAUDIO_POWER_MODE_FULL) {
+               obj->device_input &= ~g_local_mic_full_power;
+            } else {
+               obj->device_input &= ~g_local_mic_low_power;
+            }
+            XLOGD_INFO("mic error, device_input now <%s>", xraudio_devices_input_str(obj->device_input));
+            continue;
          }
-         XLOGD_INFO("mic error, device_input now <%s>", xraudio_devices_input_str(obj->device_input));
-         continue;
-      }
-      break;
-   }while(1);
-   #else
-   result = xraudio_open(obj->xraudio_obj, obj->xraudio_power_mode, obj->xraudio_privacy_mode, obj->device_input, obj->device_output, &format);
-   #endif
+         break;
+      } while(1);
+   } else {
+      result = xraudio_open(obj->xraudio_obj, obj->xraudio_power_mode, obj->xraudio_privacy_mode, obj->device_input, obj->device_output, &format);
+   }
 
    if(result != XRAUDIO_RESULT_OK) {
       XLOGD_ERROR("xraudio open <%s>", xraudio_result_str(result));
@@ -377,11 +382,9 @@ void xrsr_xraudio_device_close(xrsr_xraudio_object_t object) {
          xraudio_stream_stop(obj->xraudio_obj, device, -1);
          stream->active = false;
       }
-      if(stream->detecting) {
-         xraudio_detect_stop(obj->xraudio_obj);
-         stream->detecting = false;
-      }
    }
+
+   xrsr_xraudio_keyword_detect_stop(obj);
 
    if(obj->xraudio_state == XRSR_XRAUDIO_STATE_OPENED) {
       xraudio_close(obj->xraudio_obj);
@@ -407,12 +410,13 @@ void xrsr_xraudio_keyword_detect_params(xrsr_xraudio_object_t *object, xraudio_k
 
    bool changed = (obj->keyword_sensitivity != keyword_sensitivity);
 
-   obj->keyword_sensitivity   = keyword_sensitivity;
+   obj->keyword_sensitivity = keyword_sensitivity;
+   obj->default_sensitivity = false;
 
    xrsr_xraudio_stream_t *stream = &obj->xraudio_streams[XRSR_SESSION_GROUP_DEFAULT];
 
    if(changed && (stream->detecting)) {
-      xraudio_result_t result = xraudio_detect_params(obj->xraudio_obj, obj->keyword_sensitivity);
+      xraudio_result_t result = xraudio_detect_params(obj->xraudio_obj, &obj->keyword_sensitivity);
       if(XRAUDIO_RESULT_OK != result) {
          XLOGD_ERROR("xraudio_detect_params <%s>", xraudio_result_str(result));
       }
@@ -429,12 +433,20 @@ void xrsr_xraudio_keyword_detect_restart(xrsr_xraudio_object_t object) {
    xrsr_xraudio_keyword_detect_start(obj);
 }
 
-void xrsr_xraudio_keyword_detect_start(xrsr_xraudio_obj_t *obj) {
-   XLOGD_INFO("sensitivity <%f>", obj->keyword_sensitivity);
-
+static void xrsr_xraudio_keyword_detect_start(xrsr_xraudio_obj_t *obj) {
    xrsr_xraudio_stream_t *stream = &obj->xraudio_streams[XRSR_SESSION_GROUP_DEFAULT];
 
-   xraudio_result_t result = xraudio_detect_params(obj->xraudio_obj, obj->keyword_sensitivity);
+   if(stream->detecting) { // already armed
+      return;
+   }
+
+   if(obj->default_sensitivity) {
+      XLOGD_INFO("sensitivity <default>");
+   } else {
+      XLOGD_INFO("sensitivity <%f>", obj->keyword_sensitivity);
+   }
+
+   xraudio_result_t result = xraudio_detect_params(obj->xraudio_obj, obj->default_sensitivity ? NULL : &obj->keyword_sensitivity);
    if(XRAUDIO_RESULT_OK != result) {
       XLOGD_ERROR("xraudio_detect_params <%s>", xraudio_result_str(result));
    }
@@ -453,7 +465,14 @@ void xrsr_xraudio_keyword_detect_start(xrsr_xraudio_obj_t *obj) {
    }
 }
 
-void xrsr_xraudio_keyword_detect_stop(xrsr_xraudio_obj_t *obj) {
+static void xrsr_xraudio_keyword_detect_stop(xrsr_xraudio_obj_t *obj) {
+   xrsr_xraudio_stream_t *stream = &obj->xraudio_streams[XRSR_SESSION_GROUP_DEFAULT];
+
+   if(!stream->detecting) { // already stopped
+      return;
+   }
+   stream->detecting = false;
+
    xraudio_result_t result = xraudio_detect_stop(obj->xraudio_obj);
 
    if(result != XRAUDIO_RESULT_OK) {
@@ -461,6 +480,7 @@ void xrsr_xraudio_keyword_detect_stop(xrsr_xraudio_obj_t *obj) {
        return;
    }
    obj->xraudio_state = XRSR_XRAUDIO_STATE_OPENED;
+  
 }
 
 void xrsr_xraudio_keyword_detected(xrsr_xraudio_object_t object, xrsr_queue_msg_keyword_detected_t *msg, xrsr_src_t current_session_src, bool requested_more_audio, bool *audio_stream_start) {
@@ -519,11 +539,12 @@ void xrsr_xraudio_keyword_detected(xrsr_xraudio_object_t object, xrsr_queue_msg_
 
    XLOGD_INFO("Keyword detected for source <%s>", xrsr_src_str(src));
 
-   xrsr_session_request_t input_format;
+   xrsr_session_request_t input_format = { 0 };
    input_format.type = XRSR_SESSION_REQUEST_TYPE_AUDIO_MIC;
 
    // Call the appropriate handler based on the source
-   xrsr_session_begin(src, user_initiated, msg->xraudio_format, detector_result, input_format, uuid_is_null(msg->uuid) ? NULL : &msg->uuid, false, false);
+   uint8_t dst_index = 0;
+   xrsr_session_begin(src, dst_index, user_initiated, msg->xraudio_format, detector_result, input_format, uuid_is_null(msg->uuid) ? NULL : &msg->uuid, false, false);
 }
 
 void xrsr_xraudio_keyword_detect_error(xrsr_xraudio_object_t object, xraudio_devices_input_t source) {
@@ -666,11 +687,9 @@ bool xrsr_xraudio_stream_begin(xrsr_xraudio_object_t object, const char *stream_
 }
 
 xrsr_session_group_t xrsr_xraudio_source_to_group(xraudio_devices_input_t source) {
-   #ifdef MICROPHONE_TAP_ENABLED
    if(source == XRAUDIO_DEVICE_INPUT_MIC_TAP) {
       return(XRSR_SESSION_GROUP_MIC_TAP);
    }
-   #endif
    return(XRSR_SESSION_GROUP_DEFAULT);
 }
 
@@ -777,9 +796,10 @@ void xrsr_xraudio_stream_event(xraudio_devices_input_t source, audio_in_callback
    xrsr_queue_msg_push(xrsr_msgq_fd_get(), (const char *)&msg, sizeof(msg));
 }
 
-bool xrsr_xraudio_session_request(xrsr_xraudio_object_t object, xrsr_src_t src, xraudio_input_format_t xraudio_format, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util) {
+bool xrsr_xraudio_session_request(xrsr_xraudio_object_t object, xrsr_src_t src, uint8_t dst_index, xraudio_input_format_t xraudio_format, xrsr_session_request_t input_format, const uuid_t *uuid, bool low_latency, bool low_cpu_util) {
    xrsr_xraudio_obj_t *obj = (xrsr_xraudio_obj_t *)object;
    xraudio_keyword_detector_result_t *detector_result = NULL;
+   xraudio_keyword_detector_result_t keyword_result_hal = {0};
 
    if(!xrsr_xraudio_object_is_valid(obj)) {
       XLOGD_ERROR("invalid xrsr xraudio object");
@@ -795,10 +815,7 @@ bool xrsr_xraudio_session_request(xrsr_xraudio_object_t object, xrsr_src_t src, 
    }
 
    if(src != XRSR_SRC_MICROPHONE_TAP) {
-      xrsr_xraudio_stream_t *stream = &obj->xraudio_streams[XRSR_SESSION_GROUP_DEFAULT];
-      if(stream->detecting) {
-         xraudio_detect_stop(obj->xraudio_obj);
-      }
+      xrsr_xraudio_keyword_detect_stop(obj);
    }
 
    if(input_format.type == XRSR_SESSION_REQUEST_TYPE_AUDIO_FD) { // Set the audio input format and file descriptor (even if not available yet)
@@ -808,8 +825,7 @@ bool xrsr_xraudio_session_request(xrsr_xraudio_object_t object, xrsr_src_t src, 
    }
 
    if(input_format.type == XRSR_SESSION_REQUEST_TYPE_AUDIO_MIC) {
-      if(input_format.value.audio_mic.stream_params_required == true) {
-         xraudio_keyword_detector_result_t keyword_result_hal = {0};
+      if(input_format.value.audio_mic.stream_params_required == true) {         
          keyword_result_hal.dynamic_gain_update = input_format.value.audio_mic.dynamic_gain_update;
          xraudio_result_t result = xraudio_stream_keyword_info_get(obj->xraudio_obj, src, &keyword_result_hal);
          if(result != XRAUDIO_RESULT_OK) {
@@ -820,7 +836,7 @@ bool xrsr_xraudio_session_request(xrsr_xraudio_object_t object, xrsr_src_t src, 
       }
    }
 
-   xrsr_session_begin(src, detector_result == NULL, xraudio_format, detector_result, input_format, uuid, low_latency, low_cpu_util);
+   xrsr_session_begin(src, dst_index, detector_result == NULL, xraudio_format, detector_result, input_format, uuid, low_latency, low_cpu_util);
 
    return(true);
 }
@@ -1126,7 +1142,7 @@ xrsr_audio_format_t xrsr_xraudio_format_to_xrsr(xraudio_input_format_t format) {
 }
 
 xraudio_input_format_t xrsr_xrsr_format_to_xraudio(xrsr_audio_format_t format) {
-   xraudio_input_format_t xraudio_format;
+   xraudio_input_format_t xraudio_format = { 0 };
    xraudio_format.container     = XRAUDIO_CONTAINER_NONE;
    xraudio_format.encoding.type = XRAUDIO_ENCODING_PCM;
    xraudio_format.sample_rate   = 16000;
