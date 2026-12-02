@@ -1160,8 +1160,20 @@ void xraudio_msg_record_start(xraudio_thread_state_t *state, void *msg) {
       }
       if(record->source != XRAUDIO_DEVICE_INPUT_MIC_TAP) {
          // The HAL start is counted from the first sample delivered, where the keyword begins at endpoints.begin
-         const xraudio_kwd_endpoints_t *endpoints = &state->record.keyword_detector.result.endpoints;
-         xraudio_input_record_from_t from   = record->stream_from[origin_index];
+         xraudio_input_record_from_t from = record->stream_from[origin_index];
+         xraudio_kwd_endpoints_t current_endpoints = {0};
+         if(from == XRAUDIO_INPUT_RECORD_FROM_KEYWORD_BEGIN || from == XRAUDIO_INPUT_RECORD_FROM_KEYWORD_END) {
+            xraudio_hal_stream_params_t stream_params = {0};
+            if(state->params.hal_plugin->input_stream_params_get(state->params.hal_input_obj, &stream_params) && stream_params.valid) {
+               current_endpoints.valid = true;
+               current_endpoints.pre   = stream_params.kwd_pre;
+               current_endpoints.begin = stream_params.kwd_begin;
+               current_endpoints.end   = stream_params.kwd_end;
+            } else {
+               XLOGD_WARN("keyword endpoints unavailable, resolving origin from sample 0");
+            }
+         }
+         const xraudio_kwd_endpoints_t *endpoints = &current_endpoints;
          int32_t                     offset = record->stream_begin_offset[origin_index];
          int64_t                     start  = 0;
          bool                        valid  = true;
