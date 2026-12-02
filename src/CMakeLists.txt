@@ -4,7 +4,7 @@ option(WS_ENABLED,               "speech router websocket protocol"            O
 option(WS_NOPOLL_PATCHES,        "speech router websocket nopoll patches"      OFF)
 option(SDT_ENABLED,              "speech router secure data transfer protocol" OFF)
 option(INSTALL_INTERNAL_HEADERS, "Install internal sub-component headers"      OFF)
-option(USE_RDKE_HAL "Use the native RDK-E FFV HAL instead of the RDK-V HAL, KWD and ALG plugins" ON)
+option(USE_RDKE_HAL "Use the native RDK-E FFV HAL instead of the RDK-V HAL, KWD and ALG plugins" OFF)
 #USE_RDKE_HAL must be set by a recipe rather than here but leaving this in for test purposes
 
 add_library(xr-voice-sdk SHARED)
