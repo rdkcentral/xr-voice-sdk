@@ -96,7 +96,8 @@ typedef enum {
    XRAUDIO_MAIN_QUEUE_MSG_TYPE_PRIVACY_MODE_GET                = 22,
    XRAUDIO_MAIN_QUEUE_MSG_TYPE_CAPTURE_PARAMS_SET              = 23,
    XRAUDIO_MAIN_QUEUE_MSG_TYPE_INPUT_SOURCE_FD_SET             = 24,
-   XRAUDIO_MAIN_QUEUE_MSG_TYPE_INVALID                         = 25,
+   XRAUDIO_MAIN_QUEUE_MSG_TYPE_DETECT_RESTART                  = 25,
+   XRAUDIO_MAIN_QUEUE_MSG_TYPE_INVALID                         = 26,
 } xraudio_main_queue_msg_type_t;
 
 #ifdef XRAUDIO_RESOURCE_MGMT
@@ -410,6 +411,13 @@ typedef struct {
    xraudio_result_t *                result;
 } xraudio_main_queue_msg_input_source_fd_set_t;
 
+typedef struct {
+   xraudio_main_queue_msg_header_t   header;
+   sem_t *                           semaphore;
+   xraudio_result_t *                result;
+   bool                              release_session; // Free the session group acquired by the rejected detection
+} xraudio_main_queue_msg_detect_restart_t;
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -445,6 +453,10 @@ bool xraudio_devices_input_is_valid(xraudio_devices_input_t devices);
 bool xraudio_devices_output_is_valid(xraudio_devices_output_t devices);
 
 bool xraudio_hal_msg_async_handler(void *msg);
+
+#ifdef USE_RDKE_HAL
+void xraudio_native_detect_prepare(xr_mq_t msgq);
+#endif
 
 xraudio_result_t xraudio_capture_file_delete_all(const char *dir_path);
 

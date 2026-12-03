@@ -33,6 +33,7 @@
 #include "xraudio.h"
 #include "vsdk_private.h"
 #include "xraudio_private.h"
+#include "vsdk_ffv_adapter.h"
 
 #define POLAR_ACTIVITY_PERIOD_IN_MSEC    (50)
 
@@ -230,8 +231,13 @@ xraudio_input_object_t xraudio_input_object_create(xraudio_hal_obj_t hal_obj, ui
 
    if(dsp_config != NULL) {
       obj->dsp_config            = *dsp_config;
+      #ifndef USE_RDKE_HAL
       obj->kwd_enabled           = (vsdk_kwd_plugin_get() == NULL) ? false : true;
       obj->dga_enabled           = (vsdk_dga_plugin_get() == NULL) ? false : true;
+      #else
+      obj->kwd_enabled           = true;
+      obj->dga_enabled           = false;
+      #endif
       obj->hal_plugin            = vsdk_hal_plugin_get();
       obj->eos_plugin            = vsdk_eos_plugin_get();
       obj->sdf_plugin            = vsdk_sdf_plugin_get();
@@ -697,7 +703,7 @@ xraudio_result_t xraudio_input_stream_keyword_info_get(xraudio_object_t object, 
 
    if(obj->kwd_enabled) {
       xraudio_hal_stream_params_t stream_params;
-      if(!obj->hal_plugin->input_stream_params_get(object, &stream_params)) {
+      if(!obj->hal_plugin->input_stream_params_get(obj->hal_input_obj, &stream_params)) {
          XLOGD_ERROR("Failed to read HAL keyword parameters");
          return(XRAUDIO_RESULT_ERROR_INPUT);
       }
@@ -1208,7 +1214,7 @@ xraudio_result_t xraudio_input_keyword_detect(xraudio_input_object_t object, key
    XRAUDIO_RECORD_MUTEX_LOCK();
 
    xraudio_input_session_t *session = &obj->sessions[XRAUDIO_INPUT_SESSION_GROUP_DEFAULT];
-
+   #ifndef USE_RDKE_HAL
    // Ensure that the microphone is not already open
    if(session->state != XRAUDIO_INPUT_STATE_IDLING) {
       XLOGD_ERROR("invalid state <%s>.", xraudio_input_state_str(session->state));
@@ -1222,6 +1228,7 @@ xraudio_result_t xraudio_input_keyword_detect(xraudio_input_object_t object, key
       XRAUDIO_RECORD_MUTEX_UNLOCK();
       return(XRAUDIO_RESULT_ERROR_PARAMS);
    }
+   #endif
    
    session->state = XRAUDIO_INPUT_STATE_DETECTING;
    xraudio_result_t result = xraudio_input_dispatch_detect(obj, callback, param, synchronous);
@@ -1588,6 +1595,11 @@ void xraudio_input_dispatch_idle_start(xraudio_input_obj_t *obj) {
 }
 
 void xraudio_input_dispatch_idle_stop(xraudio_input_obj_t *obj) {
+   #ifdef USE_RDKE_HAL
+   if(obj->hal_plugin != vsdk_ffv_adapter_api_get()) {
+      return;
+   }
+   #endif
    xraudio_queue_msg_record_idle_stop_t msg;
    msg.header.type = XRAUDIO_MAIN_QUEUE_MSG_TYPE_RECORD_IDLE_STOP;
 
@@ -1696,12 +1708,14 @@ xraudio_result_t xraudio_input_dispatch_detect(xraudio_input_obj_t *obj, keyword
 }
 
 xraudio_result_t xraudio_input_dispatch_detect_params(xraudio_input_obj_t *obj) {
+   #ifndef USE_RDKE_HAL
    xraudio_queue_msg_detect_params_t msg;
    msg.header.type            = XRAUDIO_MAIN_QUEUE_MSG_TYPE_DETECT_PARAMS;
    msg.default_sensitivity    = obj->detect_params.default_sensitivity;
    msg.sensitivity            = obj->detect_params.sensitivity;
 
    xraudio_input_queue_msg_push(obj, (const char *)&msg, sizeof(msg));
+   #endif
    return(XRAUDIO_RESULT_OK);
 }
 
