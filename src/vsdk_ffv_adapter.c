@@ -30,6 +30,7 @@
 #include <time.h>
 #include <jansson.h>
 #include <pthread.h>
+#include <dlfcn.h>
 
 #include <xr_voice_sdk.h>
 
@@ -1037,8 +1038,140 @@ static void vsdk_ffv_adapter_plugin_api_init(vsdk_ffv_adapter_t *vsdk_ffv_adapte
    };
 }
 
-void vsdk_ffv_adapter_set_interface_plugin(xr_ffv_hal_plugin_func_t *plugin) {
-   g_vsdk_ffv_adapter.ffv_hal_interface_plugin = plugin;
+// Stubs used when the FFV HAL library does not export a function
+static FFVhalHandle STUB_FFVhal_getService(void) {
+   return(NULL);
+}
+
+static void STUB_FFVhal_destroy(FFVhalHandle handle) {
+   (void)handle;
+}
+
+static FFVhalApiStatus_t STUB_FFVhal_GetCapabilities(FFVhalHandle handle, FFVhalCapabilities_t *pCapabilities) {
+   (void)handle; (void)pCapabilities;
+   return(EX_UNSUPPORTED_OPERATION);
+}
+
+static FFVhalApiStatus_t STUB_FFVhal_getState(FFVhalHandle handle, FFVhalState_t *pState) {
+   (void)handle; (void)pState;
+   return(EX_UNSUPPORTED_OPERATION);
+}
+
+static FFVhalApiStatus_t STUB_FFVhal_getStatus(FFVhalHandle handle, FFVhalStatus_t *pStatus) {
+   (void)handle; (void)pStatus;
+   return(EX_UNSUPPORTED_OPERATION);
+}
+
+static FFVhalApiStatus_t STUB_FFVhal_getChannelStatus(FFVhalHandle handle, const char *pChannelType, FFVhalChannelStatus_t *pChannelStatus) {
+   (void)handle; (void)pChannelType; (void)pChannelStatus;
+   return(EX_UNSUPPORTED_OPERATION);
+}
+
+static FFVhalApiStatus_t STUB_FFVhal_getKeywordMetaData(FFVhalHandle handle, unsigned char **ppMetaData) {
+   (void)handle; (void)ppMetaData;
+   return(EX_UNSUPPORTED_OPERATION);
+}
+
+static FFVhalApiStatus_t STUB_FFVhal_setConfiguration(FFVhalHandle handle, char *pConfiguration) {
+   (void)handle; (void)pConfiguration;
+   return(EX_UNSUPPORTED_OPERATION);
+}
+
+static FFVhalApiStatus_t STUB_FFVhal_registerEventListeners(FFVhalHandle handle, FFVhalOnStateChangedCb_t onStateChanged, FFVhalOnEnteredPowerModeCb_t onEnteredPowerMode, FFVhalOnHardwareFailedCb_t onHardwareFailed) {
+   (void)handle; (void)onStateChanged; (void)onEnteredPowerMode; (void)onHardwareFailed;
+   return(EX_UNSUPPORTED_OPERATION);
+}
+
+static FFVhalApiStatus_t STUB_FFVhal_unregisterEventListeners(FFVhalHandle handle, FFVhalOnStateChangedCb_t onStateChanged, FFVhalOnEnteredPowerModeCb_t onEnteredPowerMode, FFVhalOnHardwareFailedCb_t onHardwareFailed) {
+   (void)handle; (void)onStateChanged; (void)onEnteredPowerMode; (void)onHardwareFailed;
+   return(EX_UNSUPPORTED_OPERATION);
+}
+
+static FFVhalApiStatus_t STUB_FFVhal_open(FFVhalHandle handle, FFVhalOnKeywordDetectedCb_t onKeywordDetected, FFVhalOnEndOfCommand_t onEndOfCommand, FFVhalControlHandle *pControllerHandle) {
+   (void)handle; (void)onKeywordDetected; (void)onEndOfCommand; (void)pControllerHandle;
+   return(EX_UNSUPPORTED_OPERATION);
+}
+
+static FFVhalApiStatus_t STUB_FFVhal_close(FFVhalHandle handle) {
+   (void)handle;
+   return(EX_UNSUPPORTED_OPERATION);
+}
+
+static FFVhalApiStatus_t STUB_FFVhal_openChannel(FFVhalControlHandle controllerHandle, const char *pChannelType, FFVhalFileDescriptor *pFileDescriptor) {
+   (void)controllerHandle; (void)pChannelType; (void)pFileDescriptor;
+   return(EX_UNSUPPORTED_OPERATION);
+}
+
+static FFVhalApiStatus_t STUB_FFVhal_closeChannel(FFVhalControlHandle controllerHandle, const char *pChannelType) {
+   (void)controllerHandle; (void)pChannelType;
+   return(EX_UNSUPPORTED_OPERATION);
+}
+
+static FFVhalApiStatus_t STUB_FFVhal_setPrivacyState(FFVhalControlHandle controllerHandle, bool activate) {
+   (void)controllerHandle; (void)activate;
+   return(EX_UNSUPPORTED_OPERATION);
+}
+
+static FFVhalApiStatus_t STUB_FFVhal_setPowerMode(FFVhalControlHandle controllerHandle, FFVhalPowerMode_t powerMode) {
+   (void)controllerHandle; (void)powerMode;
+   return(EX_UNSUPPORTED_OPERATION);
+}
+
+static xr_ffv_hal_plugin_func_t g_vsdk_ffv_plugin_func;
+
+// Resolves one FFVhal_* function from the HAL library, falling back to its stub if the library does not export it.
+#define VSDK_FFV_DLSYM(handle, field, name, found) \
+   do { \
+      void *sym = dlsym((handle), #name); \
+      if(sym == NULL) { \
+         XLOGD_WARN("Failed to find FFV HAL function (" #name "), using STUB implementation"); \
+         g_vsdk_ffv_plugin_func.field = STUB_##name; \
+      } else { \
+         *(void **)(&g_vsdk_ffv_plugin_func.field) = sym; \
+         (found)++; \
+      } \
+   } while(0)
+
+bool vsdk_ffv_adapter_plugin_load(void *handle) {
+   if(handle == NULL) {
+      XLOGD_ERROR("Invalid parameters");
+      return(false);
+   }
+
+   uint32_t found = 0;
+
+   dlerror(); // Clear any existing error
+   VSDK_FFV_DLSYM(handle, get_handle,                 FFVhal_getService,             found);
+   VSDK_FFV_DLSYM(handle, destroy,                    FFVhal_destroy,                found);
+   VSDK_FFV_DLSYM(handle, get_capabilities,           FFVhal_GetCapabilities,        found);
+   VSDK_FFV_DLSYM(handle, get_state,                  FFVhal_getState,               found);
+   VSDK_FFV_DLSYM(handle, get_status,                 FFVhal_getStatus,              found);
+   VSDK_FFV_DLSYM(handle, get_channel_status,         FFVhal_getChannelStatus,       found);
+   VSDK_FFV_DLSYM(handle, get_keyword_meta_data,      FFVhal_getKeywordMetaData,     found);
+   VSDK_FFV_DLSYM(handle, set_configuration,          FFVhal_setConfiguration,       found);
+   VSDK_FFV_DLSYM(handle, register_event_listeners,   FFVhal_registerEventListeners, found);
+   VSDK_FFV_DLSYM(handle, unregister_event_listeners, FFVhal_unregisterEventListeners, found);
+   VSDK_FFV_DLSYM(handle, open,                       FFVhal_open,                   found);
+   VSDK_FFV_DLSYM(handle, close,                      FFVhal_close,                  found);
+   VSDK_FFV_DLSYM(handle, open_channel,               FFVhal_openChannel,            found);
+   VSDK_FFV_DLSYM(handle, close_channel,              FFVhal_closeChannel,           found);
+   VSDK_FFV_DLSYM(handle, set_privacy_state,          FFVhal_setPrivacyState,        found);
+   VSDK_FFV_DLSYM(handle, set_power_mode,             FFVhal_setPowerMode,           found);
+   dlerror(); // Discard the error text of the last failed lookup
+
+   if(found == 0) {
+      XLOGD_ERROR("Library does not provide any FFV HAL function");
+      vsdk_ffv_adapter_plugin_unload();
+      return(false);
+   }
+
+   g_vsdk_ffv_adapter.ffv_hal_interface_plugin = &g_vsdk_ffv_plugin_func;
+   return(true);
+}
+
+void vsdk_ffv_adapter_plugin_unload(void) {
+   g_vsdk_ffv_adapter.ffv_hal_interface_plugin = NULL;
+   memset(&g_vsdk_ffv_plugin_func, 0, sizeof(g_vsdk_ffv_plugin_func));
 }
 
 xraudio_hal_plugin_api_t *vsdk_ffv_adapter_api_get(void) {

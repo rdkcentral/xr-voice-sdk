@@ -75,22 +75,25 @@ By default the SDK loads `libxraudio-ffv-hal.so` and obtains
 with the separate KWD and ALG plugins.
 
 When built with `-DUSE_RDKE_HAL=ON` (a CMake option, off by default), the SDK
-instead loads `/vendor/lib/libxr-ffv-hal.so` and resolves
-`xr_ffv_hal_plugin_func_get()` for the native FFV HAL supplied by
-xr-ffv-hal-sky-llama. The legacy xraudio getter is not supported in this
-configuration, and a library that does not export the native getter is rejected.
+instead loads `/vendor/lib/libxr-ffv-hal.so` and resolves each `FFVhal_*`
+function (`FFVhal_getService`, `FFVhal_open`, ...) of the native FFV HAL
+supplied by xr-ffv-hal-sky-llama with `dlsym`. The legacy xraudio getter is not
+supported in this configuration, and a library that exports none of the
+`FFVhal_*` functions is rejected.
 
-The native C ABI and its 16-entry function table are defined by
-[xr_ffv_hal_plugin.h](src/xr-audio/xr_ffv_hal_plugin.h), a copy kept in this
-repository. It must match the version of the header the native HAL is built
-against.
+The HAL does not include or implement any SDK header. The native C ABI and its
+16-entry function table are defined by
+[xr_ffv_hal_plugin.h](src/xr-audio/xr_ffv_hal_plugin.h), which is private to
+the SDK. A function the HAL does not export is replaced by a stub (logged as a
+warning) that returns `EX_UNSUPPORTED_OPERATION`, or NULL for
+`FFVhal_getService`, so a HAL may provide only part of the API. The function
+signatures must still match those of the HAL.
 
-The SDK validates every native table entry before passing the table to
-[vsdk_ffv_adapter.c](src/vsdk_ffv_adapter.c), which exposes xraudio operations
-to the existing audio pipeline. The native HAL owns keyword detection and DSP
-algorithms, so separate KWD/ALG plugins are not required in this configuration.
-Native FFV output is disabled. The table remains valid while its shared library
-is loaded.
+The SDK fills the table in [vsdk_ffv_adapter.c](src/vsdk_ffv_adapter.c), which
+exposes xraudio operations to the existing audio pipeline. The native HAL owns
+keyword detection and DSP algorithms, so separate KWD/ALG plugins are not
+required in this configuration. Native FFV output is disabled. The table is
+cleared before the HAL's shared library is unloaded.
 
 The native adapter exposes the `KEYWORD` channel as 16 kHz, signed 16-bit
 mono PCM; it does not expose the raw 32-bit `MICROPHONES` channel. Session

@@ -32,7 +32,11 @@ extern "C" {
 // start_sample passed to input_stream_start_set to start the stream at the live point
 #define VSDK_FFV_STREAM_START_LIVE (UINT32_MAX)
 
-void vsdk_ffv_adapter_set_interface_plugin(xr_ffv_hal_plugin_func_t *plugin);
+// Resolves the FFVhal_* functions of an opened FFV HAL library, using a stub for each one it does not provide.
+// Returns false if the library provides none of them.
+bool vsdk_ffv_adapter_plugin_load(void *handle);
+// Must be called before the library is unloaded.
+void vsdk_ffv_adapter_plugin_unload(void);
 xraudio_hal_plugin_api_t *vsdk_ffv_adapter_api_get(void);
 void vsdk_ffv_adapter_privacy_state_adopt(xraudio_hal_obj_t hal_obj, bool enabled);
 

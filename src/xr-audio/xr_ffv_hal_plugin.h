@@ -469,11 +469,6 @@ typedef struct {
    FFVhal_setPowerMode_t             set_power_mode;
 } xr_ffv_hal_plugin_func_t;
 
-typedef xr_ffv_hal_plugin_func_t *(*xr_ffv_hal_plugin_func_get_t)(void);
-
-// The table remains valid until the plugin library is unloaded.
-xr_ffv_hal_plugin_func_t *xr_ffv_hal_plugin_func_get(void);
-
 #ifdef __cplusplus
 }
 #endif
