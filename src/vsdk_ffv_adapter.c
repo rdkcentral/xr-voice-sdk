@@ -269,7 +269,8 @@ static void vsdk_ffv_emit_session_end(vsdk_ffv_hal_obj_t *obj) {
 static void vsdk_ffv_on_state_changed_cb(FFVhalState_t oldState, FFVhalState_t newState) {
    (void)oldState;
    (void)newState;
-   //Need to fill this out.
+   //Do we need to do anything, given that the HAL changed state because the VDSK requested it?
+   //Currently we're assuming the state becomes ready once opened, is there reason not to assume that?
    XLOGD_INFO("FFV HAL state changed from %d to %d", oldState, newState);
 }
 
@@ -372,7 +373,7 @@ static void vsdk_ffv_adapter_version(xraudio_version_info_t *version_info, uint3
 
 static bool vsdk_ffv_adapter_init(json_t *obj_config) {
    (void)obj_config;
-   XLOGD_INFO("xffv_hal_interface_plugin is %p", g_vsdk_ffv_adapter.ffv_hal_interface_plugin);
+
    if(g_vsdk_ffv_adapter.ffv_hal_interface_plugin == NULL) {
       XLOGD_ERROR("FFV HAL interface plugin not loaded");
       return(false);
@@ -659,13 +660,25 @@ static void vsdk_ffv_adapter_close(xraudio_hal_obj_t hal_obj) {
 }
 
 static bool vsdk_ffv_adapter_thread_poll(void) {
-   //TODO call the HAL status function
+   /* The FFV HAL status struct look like this
+    *
+    * typedef struct
+    * {
+    *    FFVhalPowerMode_t powerMode;       // current power mode
+    *    bool keywordDetected;              // indicates if a keyword was detected on the "KEYWORD" channel
+    *    bool privacyStateActive;           // indicates if privacy state is active
+    *    int64_t vendorErrorCode;           // vendor specific error code to indicate an error condition
+    * } FFVhalStatus_t;
+    *
+    * I don't think we need to poll the HAL here. We have callbacks and errors are returned by the HAL API calls.
+    * 
+    */
    return(true);
 }
 
 static xraudio_hal_input_obj_t vsdk_ffv_adapter_input_open(xraudio_hal_obj_t hal_obj, xraudio_devices_input_t device, xraudio_input_format_t format, xraudio_device_input_configuration_t *configuration) {
 
-   XLOGD_INFO("container <%d> encoding <%d> sample_rate <%d> sample_size <%d> channel_qty <%d>", format.container, format.encoding.type, format.sample_rate, format.sample_size, format.channel_qty);
+   XLOGD_DEBUG("container <%d> encoding <%d> sample_rate <%d> sample_size <%d> channel_qty <%d>", format.container, format.encoding.type, format.sample_rate, format.sample_size, format.channel_qty);
 
    if((configuration == NULL) || !vsdk_ffv_source_is_local(device) ||
       (format.container != XRAUDIO_CONTAINER_NONE) || (format.encoding.type != XRAUDIO_ENCODING_PCM) ||
@@ -684,7 +697,7 @@ static xraudio_hal_input_obj_t vsdk_ffv_adapter_input_open(xraudio_hal_obj_t hal
       obj = existing->hal_obj;
       configuration->fd = existing->fd;
       configuration->pcm_bit_qty = 16;
-      XLOGD_INFO("called with existing input object, reusing HAL object %p and fd %d", obj, configuration->fd);
+      XLOGD_INFO("called with existing input object, reusing HAL object");
       return((xraudio_hal_input_obj_t)existing);
    } else {
       obj = (vsdk_ffv_hal_obj_t *)hal_obj;
@@ -704,7 +717,7 @@ static xraudio_hal_input_obj_t vsdk_ffv_adapter_input_open(xraudio_hal_obj_t hal
    FFVhalFileDescriptor fd = -1;
    XLOGD_INFO("channel %s, device 0x%x", channel, device);
    if(obj->ffv_api->open_channel(obj->ffv_controller, channel, &fd) != EX_NONE) {
-      XLOGD_ERROR("FFVhal_open_channel failed for channel %s", channel);
+      XLOGD_ERROR("FFVhal_open_channel failed for channel <%s>", channel);
       return(NULL);
    }
 
@@ -719,7 +732,6 @@ static xraudio_hal_input_obj_t vsdk_ffv_adapter_input_open(xraudio_hal_obj_t hal
    obj->keyword_input = input;
    configuration->fd = fd;
    configuration->pcm_bit_qty = 16;
-   XLOGD_INFO("channel %s, fd %d", channel, fd);
 
    return((xraudio_hal_input_obj_t)input);
 }
@@ -748,10 +760,10 @@ static void vsdk_ffv_adapter_input_close(xraudio_hal_input_obj_t input_obj) {
    obj->magic = 0; // the storage belongs to the HAL object and is released with it
 }
 
-//TODO: This function is currently unused and the value is returns is made up
+// This function is not used. Legacy HAL just returns 0 so we will emulate that.
 static uint32_t vsdk_ffv_adapter_input_buffer_size_get(xraudio_hal_input_obj_t obj) {
    (void)obj;
-   return(4096);
+   return(0);
 }
 
 // Discards the audio the HAL has already buffered in the pipe, so a LIVE stream starts at the current point. The HAL can

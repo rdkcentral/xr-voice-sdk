@@ -2657,7 +2657,7 @@ xraudio_result_t xraudio_privacy_mode_get(xraudio_object_t object, xraudio_devic
       return XRAUDIO_RESULT_ERROR_OBJECT;
    }
    if(enabled == NULL || input == XRAUDIO_DEVICE_INPUT_NONE) {
-      XLOGD_ERROR("Invalid params - input <%s> enabled <%p>", xraudio_devices_input_str(input), enabled);
+      XLOGD_ERROR("Invalid params - input <%s> <%s>", xraudio_devices_input_str(input), enabled?"ENABLED":"DISABLED");
       return(XRAUDIO_RESULT_ERROR_PARAMS);
    }
    if(XRAUDIO_DEVICE_INPUT_LOCAL_GET(input) == XRAUDIO_DEVICE_INPUT_NONE) {
