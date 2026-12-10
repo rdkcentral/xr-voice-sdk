@@ -122,7 +122,8 @@ typedef enum {
    XRAUDIO_MSG_TYPE_SESSION_BEGIN   = 1,
    XRAUDIO_MSG_TYPE_SESSION_END     = 2,
    XRAUDIO_MSG_TYPE_INPUT_ERROR     = 3,
-   XRAUDIO_MSG_TYPE_INVALID         = 4
+   XRAUDIO_MSG_TYPE_DETECT_RESTART  = 4, // Re-arm keyword detection after a detection that did not start a session
+   XRAUDIO_MSG_TYPE_INVALID         = 5
 } xraudio_hal_msg_type_t;
 
 typedef struct {
@@ -161,6 +162,10 @@ typedef struct {
 typedef struct {
    xraudio_hal_msg_header_t header;
 } xraudio_hal_msg_input_error_t;
+
+typedef struct {
+   xraudio_hal_msg_header_t header;
+} xraudio_hal_msg_detect_restart_t;
 
 typedef bool (*xraudio_hal_msg_callback_t)(void *msg);
 

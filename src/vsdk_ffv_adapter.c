@@ -266,6 +266,21 @@ static void vsdk_ffv_emit_session_end(vsdk_ffv_hal_obj_t *obj) {
    obj->callback(&msg);
 }
 
+// Asks xraudio to re-arm keyword detection. The channel is reopened on the xraudio main thread, not on this HAL thread.
+static void vsdk_ffv_emit_detect_restart(vsdk_ffv_hal_obj_t *obj) {
+   if((obj == NULL) || (obj->callback == NULL)) {
+      return;
+   }
+
+   xraudio_hal_msg_detect_restart_t msg;
+   memset(&msg, 0, sizeof(msg));
+   msg.header.type   = XRAUDIO_MSG_TYPE_DETECT_RESTART;
+   msg.header.source = obj->source;
+   if(!obj->callback(&msg)) {
+      XLOGD_WARN("FFV keyword detection re-arm request was not accepted");
+   }
+}
+
 static void vsdk_ffv_on_state_changed_cb(FFVhalState_t oldState, FFVhalState_t newState) {
    (void)oldState;
    (void)newState;
@@ -324,6 +339,7 @@ static void vsdk_ffv_on_keyword_detected_cb(void) {
    pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
    if(privacy_mode) {
       XLOGD_WARN("Received keyword detection in privacy mode, ignoring");
+      vsdk_ffv_emit_detect_restart(active);
    } else if(power_mode != XRAUDIO_POWER_MODE_FULL) {
       XLOGD_INFO("Deferring FFV keyword session to Control Manager in power mode <%s>",
                  xraudio_power_mode_str(power_mode));
@@ -766,12 +782,15 @@ static uint32_t vsdk_ffv_adapter_input_buffer_size_get(xraudio_hal_input_obj_t o
    return(0);
 }
 
-// Discards the audio the HAL has already buffered in the pipe, so a LIVE stream starts at the current point. The HAL can
-// still be writing a burst of buffered audio, so this is best effort and bounded.
-static void vsdk_ffv_input_drain(vsdk_ffv_input_obj_t *obj) {
+// Discards up to max_bytes of the audio the HAL has already buffered in the pipe, without waiting for more to arrive. The
+// HAL can still be writing a burst of buffered audio, so this is best effort and bounded. Returns the bytes discarded.
+static uint64_t vsdk_ffv_input_discard(vsdk_ffv_input_obj_t *obj, uint64_t max_bytes) {
    uint8_t scratch[VSDK_FFV_DRAIN_CHUNK_BYTES];
    uint64_t drained = 0;
-   while(drained < VSDK_FFV_DRAIN_MAX_BYTES) {
+   if(max_bytes > VSDK_FFV_DRAIN_MAX_BYTES) {
+      max_bytes = VSDK_FFV_DRAIN_MAX_BYTES;
+   }
+   while(drained < max_bytes) {
       struct pollfd pfd = { .fd = obj->fd, .events = POLLIN };
       int poll_rc = poll(&pfd, 1, 0);
       if((poll_rc < 0) && (errno == EINTR)) {
@@ -780,14 +799,15 @@ static void vsdk_ffv_input_drain(vsdk_ffv_input_obj_t *obj) {
       if((poll_rc <= 0) || ((pfd.revents & POLLIN) == 0)) {
          break;
       }
-      ssize_t rc = read(obj->fd, scratch, sizeof(scratch));
+      size_t chunk = ((max_bytes - drained) < sizeof(scratch)) ? (size_t)(max_bytes - drained) : sizeof(scratch);
+      ssize_t rc = read(obj->fd, scratch, chunk);
       if(rc <= 0) {
          break; // a closed or failed pipe is reported by the read that follows
       }
       drained += (uint64_t)rc;
       obj->bytes_read_total += (uint64_t)rc;
    }
-   XLOGD_INFO("discarded %llu buffered bytes to start the stream live", (unsigned long long)drained);
+   return(drained);
 }
 
 static int32_t vsdk_ffv_adapter_input_read(xraudio_hal_input_obj_t input_obj, uint8_t *data, uint32_t size, xraudio_eos_event_t *eos_event) {
@@ -809,7 +829,21 @@ static int32_t vsdk_ffv_adapter_input_read(xraudio_hal_input_obj_t input_obj, ui
    pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
 
    if(drain_pending) {
-      vsdk_ffv_input_drain(obj);
+      uint64_t drained = vsdk_ffv_input_discard(obj, VSDK_FFV_DRAIN_MAX_BYTES);
+      XLOGD_INFO("discarded %llu buffered bytes to start the stream live", (unsigned long long)drained);
+      stream_start_bytes = 0; // a live stream has no start offset
+   } else if(obj->bytes_read_total < stream_start_bytes) {
+      // Only audio already buffered is skipped, so this never blocks the audio thread waiting for the pipe to fill. A start
+      // beyond the buffered audio streams from the current point instead.
+      vsdk_ffv_input_discard(obj, stream_start_bytes - obj->bytes_read_total);
+      if(obj->bytes_read_total < stream_start_bytes) {
+         XLOGD_WARN("requested start sample %llu is beyond the buffered audio, streaming from sample %llu",
+                    (unsigned long long)(stream_start_bytes / sizeof(int16_t)), (unsigned long long)(obj->bytes_read_total / sizeof(int16_t)));
+         stream_start_bytes = obj->bytes_read_total;
+         pthread_mutex_lock(&g_vsdk_ffv_session_mutex);
+         obj->hal_obj->stream_start_sample = (uint32_t)(obj->bytes_read_total / sizeof(int16_t));
+         pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
+      }
    }
 
    size_t bytes_read = 0;
@@ -843,23 +877,12 @@ static int32_t vsdk_ffv_adapter_input_read(xraudio_hal_input_obj_t input_obj, ui
          return(-1);
       }
 
-      // Read at most what is left of the frame, or what is left to skip before the stream start
       size_t read_size = frame_size - bytes_read;
-      bool skipping = (obj->bytes_read_total < stream_start_bytes);
-      if(skipping) {
-         uint64_t skip_left = stream_start_bytes - obj->bytes_read_total;
-         if(skip_left < read_size) {
-            read_size = (size_t)skip_left;
-         }
-      }
       ssize_t rc = read(obj->fd, data + bytes_read, read_size);
       if(rc > 0) {
          size_t received = ((size_t)rc > read_size) ? read_size : (size_t)rc;
          obj->bytes_read_total += (uint64_t)received;
-         vsdk_ffv_read_deadline_set(&deadline); // The timeout is for a stalled pipe, not for skipping leading audio
-         if(!skipping) {
-            bytes_read += received;
-         }
+         bytes_read += received;
          continue;
       }
       if(rc == 0) {

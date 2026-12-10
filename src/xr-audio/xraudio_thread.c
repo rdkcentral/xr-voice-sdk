@@ -33,6 +33,7 @@
 #include <sys/resource.h>
 #include <sys/param.h>
 #include <math.h>
+#include <pthread.h>
 #include "xraudio.h"
 #include "xraudio_private.h"
 #include "xraudio_atomic.h"
@@ -554,8 +555,48 @@ static xraudio_session_voice_t g_voice_session = {0};
 #ifdef USE_RDKE_HAL
 // Native FFV keyword detection state. Detection is only armed between the router's detect and detect_stop requests; a
 // keyword that arrives while it is stopped is ignored and the HAL is rearmed when detection resumes.
-static xraudio_atomic_int_t g_ffv_detect_armed  = 1; // Only cleared for the native HAL, so other HALs are unaffected
-static xraudio_atomic_int_t g_ffv_detect_missed = 0;
+// The armed and missed flags change together, so they are guarded by one mutex that is never held across a HAL call.
+static pthread_mutex_t g_ffv_detect_mutex  = PTHREAD_MUTEX_INITIALIZER;
+static bool            g_ffv_detect_armed  = true; // Only cleared for the native HAL, so other HALs are unaffected
+static bool            g_ffv_detect_missed = false;
+
+static void xraudio_ffv_detect_state_set(bool armed, bool missed) {
+   pthread_mutex_lock(&g_ffv_detect_mutex);
+   g_ffv_detect_armed  = armed;
+   g_ffv_detect_missed = missed;
+   pthread_mutex_unlock(&g_ffv_detect_mutex);
+}
+
+// Returns true if detection is armed. Otherwise the detection is recorded as missed in the same step, so the arm that
+// follows is guaranteed to see it and rearm the HAL.
+static bool xraudio_ffv_detect_request(void) {
+   pthread_mutex_lock(&g_ffv_detect_mutex);
+   bool armed = g_ffv_detect_armed;
+   if(!armed) {
+      g_ffv_detect_missed = true;
+   }
+   pthread_mutex_unlock(&g_ffv_detect_mutex);
+   return(armed);
+}
+
+// Arms detection and returns true if a missed detection must be rearmed now. A missed detection is left pending when
+// rearm_allowed is false.
+static bool xraudio_ffv_detect_arm(bool rearm_allowed) {
+   pthread_mutex_lock(&g_ffv_detect_mutex);
+   g_ffv_detect_armed = true;
+   bool rearm = rearm_allowed && g_ffv_detect_missed;
+   if(rearm) {
+      g_ffv_detect_missed = false;
+   }
+   pthread_mutex_unlock(&g_ffv_detect_mutex);
+   return(rearm);
+}
+
+static void xraudio_ffv_detect_disarm(void) {
+   pthread_mutex_lock(&g_ffv_detect_mutex);
+   g_ffv_detect_armed = false;
+   pthread_mutex_unlock(&g_ffv_detect_mutex);
+}
 
 // Must run before the native keyword channel is opened, because the HAL can call back as soon as it is open
 void xraudio_native_detect_prepare(xr_mq_t msgq) {
@@ -573,8 +614,7 @@ void xraudio_native_detect_prepare(xr_mq_t msgq) {
    for(uint32_t group = XRAUDIO_INPUT_SESSION_GROUP_DEFAULT; group < XRAUDIO_INPUT_SESSION_GROUP_QTY; group++) {
       xraudio_atomic_int_set(&g_voice_session.source[group], XRAUDIO_DEVICE_INPUT_NONE);
    }
-   xraudio_atomic_int_set(&g_ffv_detect_armed, 0);  // The router arms detection once audio is open
-   xraudio_atomic_int_set(&g_ffv_detect_missed, 0);
+   xraudio_ffv_detect_state_set(false, false);  // The router arms detection once audio is open
 }
 #endif
 
@@ -1144,8 +1184,14 @@ void xraudio_msg_record_start(xraudio_thread_state_t *state, void *msg) {
    bool external_src = (XRAUDIO_DEVICE_INPUT_EXTERNAL_GET(instance->source) != XRAUDIO_DEVICE_INPUT_NONE) ? true : false;
 
    #ifdef USE_RDKE_HAL
-   XLOGD_INFO("setting handler_unpack to xraudio_unpack_multi_int16");
-   state->record.handler_unpack = xraudio_unpack_multi_int16;
+   if(record->format_decoded.sample_size != 2) {
+      XLOGD_ERROR("unsupported sample size %u, expected 16-bit. Trying 32-bit", record->format_decoded.sample_size);
+      state->record.handler_unpack = xraudio_unpack_multi_int32;
+   } else {
+      XLOGD_INFO("setting handler_unpack to xraudio_unpack_multi_int16");
+      state->record.handler_unpack = xraudio_unpack_multi_int16;
+   }
+
    if(!external_src && state->params.hal_plugin == vsdk_ffv_adapter_api_get()) {
       state->record.devices_input = record->source;
       instance->use_hal_eos = true;
@@ -2087,11 +2133,10 @@ void xraudio_msg_detect(xraudio_thread_state_t *state, void *msg) {
    state->record.keyword_detector.callback = detect->callback;
    state->record.keyword_detector.cb_param = detect->param;
    if(state->params.hal_plugin == vsdk_ffv_adapter_api_get()) {
-      xraudio_atomic_int_set(&g_ffv_detect_armed, 1);
       // A keyword that arrived while detection was stopped left the HAL's keyword pipe in use, so rearm it unless a local session is streaming from it
       xraudio_devices_input_t owner = xraudio_in_session_group_source_get(XRAUDIO_INPUT_SESSION_GROUP_DEFAULT);
       bool local_session = state->record.recording && XRAUDIO_DEVICE_INPUT_LOCAL_GET(owner) != XRAUDIO_DEVICE_INPUT_NONE;
-      if(!local_session && state->params.hal_input_obj != NULL && xraudio_atomic_compare_and_set(&g_ffv_detect_missed, 1, 0)) {
+      if(xraudio_ffv_detect_arm(!local_session && state->params.hal_input_obj != NULL)) {
          if(!xraudio_ffv_keyword_rearm(state, state->record.devices_input)) {
             XLOGD_ERROR("Unable to rearm FFV keyword detection");
          }
@@ -2163,7 +2208,7 @@ void xraudio_msg_detect_stop(xraudio_thread_state_t *state, void *msg) {
    }
    #else
    if(state->params.hal_plugin == vsdk_ffv_adapter_api_get()) {
-      xraudio_atomic_int_set(&g_ffv_detect_armed, 0);
+      xraudio_ffv_detect_disarm();
    }
    #endif
    if(detect_stop->synchronous) {
@@ -2353,7 +2398,7 @@ void xraudio_msg_power_mode(xraudio_thread_state_t *state, void *msg) {
    }
 
    #ifdef USE_RDKE_HAL
-   if(state->params.hal_plugin == vsdk_ffv_adapter_api_get() && state->params.hal_input_obj != NULL) {
+   if( (call_hal && state->params.hal_plugin == vsdk_ffv_adapter_api_get()) && state->params.hal_input_obj != NULL) {
       // The native HAL closes and reopens the keyword channel around a power mode change, so pick up the new descriptor
       xraudio_device_input_configuration_t configuration = { .fd = -1 };
       xraudio_hal_input_obj_t input = state->params.hal_plugin->input_open(state->params.hal_input_obj, XRAUDIO_DEVICE_INPUT_LOCAL_GET(state->record.devices_input), state->record.format_in, &configuration);
@@ -5100,9 +5145,8 @@ bool xraudio_hal_msg_async_handler(void *msg) {
          XLOGD_INFO("group <%s>", xraudio_input_session_group_str(xraudio_input_source_to_group(header->source)));
          g_voice_session.detecting = 1; // Used to make sure we don't close HAL when detecting stops
          g_voice_session.sources_supported |= XRAUDIO_DEVICE_INPUT_SINGLE;
-         if(xraudio_atomic_int_get(&g_ffv_detect_armed) == 0) { // The router discards detections while stopped, so don't acquire the group
+         if(!xraudio_ffv_detect_request()) { // The router discards detections while stopped, so don't acquire the group
             XLOGD_WARN("keyword detection is stopped, ignoring session request");
-            xraudio_atomic_int_set(&g_ffv_detect_missed, 1);
             break;
          }
          #endif
@@ -5168,6 +5212,17 @@ bool xraudio_hal_msg_async_handler(void *msg) {
          error_msg.source      = input_error->header.source;
          queue_msg_push(g_voice_session.msgq, (char *)&error_msg, sizeof(error_msg));
          ret = true;
+         break;
+      }
+      case XRAUDIO_MSG_TYPE_DETECT_RESTART: {
+         #ifdef USE_RDKE_HAL
+         // No session group was acquired for this detection, so there is nothing to release
+         xraudio_main_queue_msg_detect_restart_t restart_msg;
+         memset(&restart_msg, 0, sizeof(restart_msg));
+         restart_msg.header.type = XRAUDIO_MAIN_QUEUE_MSG_TYPE_DETECT_RESTART;
+         queue_msg_push(g_voice_session.msgq, (char *)&restart_msg, sizeof(restart_msg));
+         ret = true;
+         #endif
          break;
       }
       case XRAUDIO_MSG_TYPE_INVALID: {
