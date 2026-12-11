@@ -810,6 +810,48 @@ static uint64_t vsdk_ffv_input_discard(vsdk_ffv_input_obj_t *obj, uint64_t max_b
    return(drained);
 }
 
+// Discards audio until target_bytes of the channel have been consumed, waiting for the HAL to write what has not arrived
+// yet. The wait is bounded by a single deadline that is not extended as data arrives, so the audio thread is never held
+// longer than one frame timeout. Returns false if the target was not reached, so the caller can report it rather than
+// stream audio from before the requested start.
+static bool vsdk_ffv_input_skip_to(vsdk_ffv_input_obj_t *obj, uint64_t target_bytes) {
+   uint8_t scratch[VSDK_FFV_DRAIN_CHUNK_BYTES];
+   struct timespec deadline;
+   vsdk_ffv_read_deadline_set(&deadline);
+
+   while(obj->bytes_read_total < target_bytes) {
+      struct timespec now;
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      long long remaining_ms = ((long long)(deadline.tv_sec - now.tv_sec) * 1000) + ((deadline.tv_nsec - now.tv_nsec) / 1000000L);
+      if(remaining_ms <= 0) {
+         return(false);
+      }
+      struct pollfd pfd = { .fd = obj->fd, .events = POLLIN };
+      int poll_rc = poll(&pfd, 1, (int)remaining_ms);
+      if(poll_rc < 0) {
+         if(errno == EINTR) {
+            continue;
+         }
+         return(false);
+      }
+      if(poll_rc == 0) {
+         continue; // The deadline check above ends the wait
+      }
+      if((pfd.revents & POLLIN) == 0) {
+         return(false);
+      }
+      uint64_t remaining_bytes = target_bytes - obj->bytes_read_total;
+      size_t chunk = (remaining_bytes < sizeof(scratch)) ? (size_t)remaining_bytes : sizeof(scratch);
+      ssize_t rc = read(obj->fd, scratch, chunk);
+      if(rc > 0) {
+         obj->bytes_read_total += (uint64_t)rc;
+      } else if((rc == 0) || ((errno != EINTR) && (errno != EAGAIN) && (errno != EWOULDBLOCK))) {
+         return(false);
+      }
+   }
+   return(true);
+}
+
 static int32_t vsdk_ffv_adapter_input_read(xraudio_hal_input_obj_t input_obj, uint8_t *data, uint32_t size, xraudio_eos_event_t *eos_event) {
    vsdk_ffv_input_obj_t *obj = (vsdk_ffv_input_obj_t *)input_obj;
    if((obj == NULL) || (obj->magic != VSDK_FFV_INPUT_OBJ_MAGIC) || (obj->hal_obj == NULL) || (data == NULL) ||
@@ -831,18 +873,13 @@ static int32_t vsdk_ffv_adapter_input_read(xraudio_hal_input_obj_t input_obj, ui
    if(drain_pending) {
       uint64_t drained = vsdk_ffv_input_discard(obj, VSDK_FFV_DRAIN_MAX_BYTES);
       XLOGD_INFO("discarded %llu buffered bytes to start the stream live", (unsigned long long)drained);
-      stream_start_bytes = 0; // a live stream has no start offset
    } else if(obj->bytes_read_total < stream_start_bytes) {
-      // Only audio already buffered is skipped, so this never blocks the audio thread waiting for the pipe to fill. A start
-      // beyond the buffered audio streams from the current point instead.
-      vsdk_ffv_input_discard(obj, stream_start_bytes - obj->bytes_read_total);
-      if(obj->bytes_read_total < stream_start_bytes) {
-         XLOGD_WARN("requested start sample %llu is beyond the buffered audio, streaming from sample %llu",
-                    (unsigned long long)(stream_start_bytes / sizeof(int16_t)), (unsigned long long)(obj->bytes_read_total / sizeof(int16_t)));
-         stream_start_bytes = obj->bytes_read_total;
-         pthread_mutex_lock(&g_vsdk_ffv_session_mutex);
-         obj->hal_obj->stream_start_sample = (uint32_t)(obj->bytes_read_total / sizeof(int16_t));
-         pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
+      // The start is never moved earlier, as that would deliver audio the caller asked to exclude. If the HAL has not
+      // written up to the start in time, fail the read so the session ends instead of starting early.
+      if(!vsdk_ffv_input_skip_to(obj, stream_start_bytes)) {
+         XLOGD_ERROR("requested start sample %llu was not reached, FFV pipe at sample %llu",
+                     (unsigned long long)(stream_start_bytes / sizeof(int16_t)), (unsigned long long)(obj->bytes_read_total / sizeof(int16_t)));
+         return(-1);
       }
    }
 
@@ -983,7 +1020,9 @@ static bool vsdk_ffv_adapter_input_stream_start_set(xraudio_hal_input_obj_t inpu
    pthread_mutex_lock(&g_vsdk_ffv_session_mutex);
    if(!live) {
       hal->stream_start_sample = start_sample;
-   } // else everything the HAL had already buffered is discarded and the audio that follows is streamed
+   } else {
+      hal->stream_start_sample = 0; // everything the HAL had already buffered is discarded and the audio that follows is streamed
+   }
    hal->stream_live_pending = live;
    pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
 

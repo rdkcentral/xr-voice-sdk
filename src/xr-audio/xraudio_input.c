@@ -1214,7 +1214,7 @@ xraudio_result_t xraudio_input_keyword_detect(xraudio_input_object_t object, key
    XRAUDIO_RECORD_MUTEX_LOCK();
 
    xraudio_input_session_t *session = &obj->sessions[XRAUDIO_INPUT_SESSION_GROUP_DEFAULT];
-   #ifndef USE_RDKE_HAL
+
    // Ensure that the microphone is not already open
    if(session->state != XRAUDIO_INPUT_STATE_IDLING) {
       XLOGD_ERROR("invalid state <%s>.", xraudio_input_state_str(session->state));
@@ -1228,7 +1228,6 @@ xraudio_result_t xraudio_input_keyword_detect(xraudio_input_object_t object, key
       XRAUDIO_RECORD_MUTEX_UNLOCK();
       return(XRAUDIO_RESULT_ERROR_PARAMS);
    }
-   #endif
    
    session->state = XRAUDIO_INPUT_STATE_DETECTING;
    xraudio_result_t result = xraudio_input_dispatch_detect(obj, callback, param, synchronous);

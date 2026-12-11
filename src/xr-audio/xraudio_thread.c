@@ -1184,8 +1184,9 @@ void xraudio_msg_record_start(xraudio_thread_state_t *state, void *msg) {
    bool external_src = (XRAUDIO_DEVICE_INPUT_EXTERNAL_GET(instance->source) != XRAUDIO_DEVICE_INPUT_NONE) ? true : false;
 
    #ifdef USE_RDKE_HAL
-   if(record->format_decoded.sample_size != 2) {
-      XLOGD_ERROR("unsupported sample size %u, expected 16-bit. Trying 32-bit", record->format_decoded.sample_size);
+   if(state->record.pcm_bit_qty > 16) {
+      XLOGD_WARN("unexpected input pcm bit qty <%u>, expected 16-bit.", state->record.pcm_bit_qty);
+      XLOGD_INFO("setting handler_unpack to xraudio_unpack_multi_int32");
       state->record.handler_unpack = xraudio_unpack_multi_int32;
    } else {
       XLOGD_INFO("setting handler_unpack to xraudio_unpack_multi_int16");
@@ -2376,9 +2377,6 @@ void xraudio_msg_power_mode(xraudio_thread_state_t *state, void *msg) {
    xraudio_result_t result = XRAUDIO_RESULT_OK;
    // Call HAL to enter the power mode
    bool call_hal = (state->params.hal_plugin != NULL);
-   #ifndef USE_RDKE_HAL
-   call_hal = (state->params.kwd_plugin != NULL);
-   #endif
 
    #ifdef USE_RDKE_HAL
    if(call_hal && state->params.hal_plugin == vsdk_ffv_adapter_api_get()) {
@@ -2393,7 +2391,7 @@ void xraudio_msg_power_mode(xraudio_thread_state_t *state, void *msg) {
    }
    #endif
 
-   if(call_hal && !state->params.hal_plugin->power_mode(state->params.hal_obj, power_mode->power_mode)) {
+   if(call_hal && state->params.hal_plugin->power_mode != NULL && !state->params.hal_plugin->power_mode(state->params.hal_obj, power_mode->power_mode)) {
       result = XRAUDIO_RESULT_ERROR_INTERNAL;
    }
 
@@ -2423,11 +2421,8 @@ void xraudio_msg_privacy_mode(xraudio_thread_state_t *state, void *msg) {
    xraudio_result_t result = XRAUDIO_RESULT_OK;
    // Call HAL to enter the privacy mode
    bool call_hal = (state->params.hal_plugin != NULL);
-   #ifndef USE_RDKE_HAL
-   call_hal = (state->params.kwd_plugin != NULL);
-   #endif
 
-   if(call_hal && !state->params.hal_plugin->privacy_mode(state->params.hal_obj, privacy_mode->enable)) {
+   if(call_hal && state->params.hal_plugin->privacy_mode != NULL && !state->params.hal_plugin->privacy_mode(state->params.hal_obj, privacy_mode->enable)) {
       result = XRAUDIO_RESULT_ERROR_INTERNAL;
    }
 
@@ -2445,11 +2440,8 @@ void xraudio_msg_privacy_mode_get(xraudio_thread_state_t *state, void *msg) {
    xraudio_result_t result = XRAUDIO_RESULT_OK;
    //Call HAL to get mute state
    bool call_hal = (state->params.hal_plugin != NULL);
-   #ifndef USE_RDKE_HAL
-   call_hal = (state->params.kwd_plugin != NULL);
-   #endif
 
-   if(call_hal && !state->params.hal_plugin->privacy_mode_get(state->params.hal_obj, privacy_mode_get->enabled)) {
+   if(call_hal && state->params.hal_plugin->privacy_mode_get != NULL && !state->params.hal_plugin->privacy_mode_get(state->params.hal_obj, privacy_mode_get->enabled)) {
       result = XRAUDIO_RESULT_ERROR_INTERNAL;
    }
 
