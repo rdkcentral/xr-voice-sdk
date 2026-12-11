@@ -28,7 +28,10 @@
 #include <xr_voice_sdk.h>
 #include <vsdk_version.h>
 #include <vsdk_private.h>
-
+#ifdef USE_RDKE_HAL
+#include "xr_ffv_hal_interface.h"
+#include "vsdk_ffv_adapter.h"
+#endif
 #define VSDK_VENDOR_OPTIONS_FILE  "/etc/vendor/input/vsdk_options.json"
 
 typedef struct {
@@ -143,15 +146,18 @@ void vsdk_term(void) {
 
    if(g_vsdk.hal_in_enabled || g_vsdk.hal_out_enabled) {
       XLOGD_INFO("unload FFV hal");
-      if(dlclose(g_vsdk.ffv_plugins.handle_ffv_hal) != 0) {
+      #ifdef USE_RDKE_HAL
+      vsdk_ffv_adapter_plugin_unload(); // the functions live in the library that is unloaded below
+      #endif
+      if(g_vsdk.ffv_plugins.handle_ffv_hal != NULL && dlclose(g_vsdk.ffv_plugins.handle_ffv_hal) != 0) {
          const char *err = dlerror();
          XLOGD_ERROR("dlclose failed for FFV HAL <%s>", (err != NULL) ? err : "unknown error");
       }
-      if(dlclose(g_vsdk.ffv_plugins.handle_ffv_kwd) != 0) {
+      if(g_vsdk.ffv_plugins.handle_ffv_kwd != NULL && dlclose(g_vsdk.ffv_plugins.handle_ffv_kwd) != 0) {
          const char *err = dlerror();
          XLOGD_ERROR("dlclose failed for FFV KWD <%s>", (err != NULL) ? err : "unknown error");
       }
-      if(dlclose(g_vsdk.ffv_plugins.handle_ffv_alg) != 0) {
+      if(g_vsdk.ffv_plugins.handle_ffv_alg != NULL && dlclose(g_vsdk.ffv_plugins.handle_ffv_alg) != 0) {
          const char *err = dlerror();
          XLOGD_ERROR("dlclose failed for FFV ALG <%s>", (err != NULL) ? err : "unknown error");
       }
@@ -342,6 +348,7 @@ void vsdk_parse_options(bool *curtail_xlog, bool *curtail_xraudio, bool *xraudio
 
 bool vsdk_load_plugin_ffv(vsdk_ffv_plugin_handles_t *handles) {
    if(handles == NULL) {
+      XLOGD_ERROR("invalid parameters");
       return(false);
    }
 
@@ -356,24 +363,32 @@ bool vsdk_load_plugin_ffv(vsdk_ffv_plugin_handles_t *handles) {
       }
 
       handles->handle_ffv_kwd  = vsdk_load_plugin_ffv_kwd();
-
+      #ifndef USE_RDKE_HAL
       if(handles->handle_ffv_kwd == NULL) {
          break;
       }
+      #endif
 
       handles->handle_ffv_alg = vsdk_load_plugin_ffv_alg(&handles->handle_ffv_ppr);
-
+      #ifndef USE_RDKE_HAL
       if(handles->handle_ffv_alg == NULL) {
          break;
       }
+      #endif
 
       handles->handle_ffv_sdf = vsdk_load_plugin_ffv_sdf();
       handles->handle_ffv_ovc = vsdk_load_plugin_ffv_ovc();
+
       ret = true;
    } while(0);
 
    if(!ret) {
       if(handles->handle_ffv_hal != NULL) {
+         g_vsdk.hal_plugin = NULL;
+         g_vsdk.hal_out_enabled = false;
+         #ifdef USE_RDKE_HAL
+         vsdk_ffv_adapter_plugin_unload();
+         #endif
          if(dlclose(handles->handle_ffv_hal) != 0) {
             const char *err = dlerror();
             XLOGD_ERROR("dlclose failed for FFV HAL <%s>", (err != NULL) ? err : "unknown error");
@@ -423,6 +438,9 @@ bool vsdk_load_plugin_ffv(vsdk_ffv_plugin_handles_t *handles) {
 }
 
 void *vsdk_load_plugin_ffv_kwd(void) {
+#ifdef USE_RDKE_HAL
+   return(NULL);
+#else
    void *handle = NULL;
    const char *so_path_vd = "/vendor/lib/libxraudio-ffv-kwd.so";
    const char *so_path_mw = "/usr/lib/libxraudio-ffv-kwd.so";
@@ -488,9 +506,15 @@ void *vsdk_load_plugin_ffv_kwd(void) {
    XLOGD_INFO("Loaded required plugin KWD.");
 
    return(handle);
+   #endif
 }
 
 void *vsdk_load_plugin_ffv_alg(void **handle_ppr) {
+#ifdef USE_RDKE_HAL
+   g_vsdk.dga_plugin = NULL;
+   g_vsdk.eos_plugin = NULL;
+   return(NULL);
+#else
    void *handle = NULL;
    const char *so_path_vd = "/vendor/lib/libxraudio-ffv-algorithms.so";
    const char *so_path_mw = "/usr/lib/libxraudio-ffv-algorithms.so";
@@ -640,6 +664,7 @@ void *vsdk_load_plugin_ffv_alg(void **handle_ppr) {
    XLOGD_INFO("FFV ALG plugin is loaded."); // TODO Print the version info here
    
    return(handle);
+#endif
 }
 
 void *vsdk_load_plugin_ffv_hal(bool *out_enabled) {
@@ -649,8 +674,14 @@ void *vsdk_load_plugin_ffv_hal(bool *out_enabled) {
       *out_enabled = false;
    }
 
+   #ifndef USE_RDKE_HAL
    const char *so_path_vd = "/vendor/lib/libxraudio-ffv-hal.so";
    const char *so_path_mw = "/usr/lib/libxraudio-ffv-hal.so";
+   #else
+   const char *so_path_vd = "/vendor/lib/libxr-ffv-hal.so";
+   const char *so_path_mw = NULL;
+   #endif
+
    if(vsdk_file_exists(so_path_vd)) {
       handle = dlopen(so_path_vd, RTLD_NOW);
    } else if(vsdk_file_exists(so_path_mw)) {
@@ -667,11 +698,31 @@ void *vsdk_load_plugin_ffv_hal(bool *out_enabled) {
 
    dlerror();  // Clear any existing error
 
+   #ifdef USE_RDKE_HAL
+   // The RDK-E build only works through the xr_ffv_hal_interface adapter. A legacy xraudio HAL plugin is not supported.
+   if(!vsdk_ffv_adapter_plugin_load(handle)) {
+      XLOGD_ERROR("Required FFV HAL interface not present. Legacy xraudio HAL plugins are not supported in this build.");
+      if(dlclose(handle) != 0) {
+         const char *err = dlerror();
+         XLOGD_ERROR("dlclose failed for FFV HAL <%s>", (err != NULL) ? err : "unknown error");
+      }
+      return(NULL);
+   }
+
+   XLOGD_INFO("Loading required plugin HAL through xr_ffv_hal_interface adapter.");
+   g_vsdk.hal_plugin = vsdk_ffv_adapter_api_get();
+
+   if(out_enabled != NULL) {
+      *out_enabled = false;
+   }
+
+   return(handle);
+   #else
    xraudio_hal_plugin_api_get_t plugin_api_get = (xraudio_hal_plugin_api_get_t)dlsym(handle, "xraudio_hal_plugin_api_get");
    char *error = dlerror();
 
-   if(error != NULL) {
-      XLOGD_ERROR("Required plugin HAL not present, error <%s>", error);
+   if(error != NULL || plugin_api_get == NULL) {
+      XLOGD_ERROR("Required plugin HAL not present, error <%s>", (error != NULL) ? error : "getter is NULL");
       if(dlclose(handle) != 0) {
          const char *err = dlerror();
          XLOGD_ERROR("dlclose failed for FFV HAL <%s>", (err != NULL) ? err : "unknown error");
@@ -739,9 +790,13 @@ void *vsdk_load_plugin_ffv_hal(bool *out_enabled) {
    XLOGD_INFO("Loaded required plugin HAL.");
       
    return(handle);
+   #endif
 }
 
 void *vsdk_load_plugin_ffv_sdf(void) {
+   #ifdef USE_RDKE_HAL
+   return(NULL);
+   #else
    void *handle = NULL;
    const char *so_path_vd = "/vendor/lib/libxraudio-sdf.so";
    const char *so_path_mw = "/usr/lib/libxraudio-sdf.so";
@@ -797,9 +852,13 @@ void *vsdk_load_plugin_ffv_sdf(void) {
    }
    
    return(handle);
+   #endif
 }
 
 void *vsdk_load_plugin_ffv_ovc(void) {
+   #ifdef USE_RDKE_HAL
+   return(NULL);
+   #else
    void *handle = NULL;
    const char *so_path_vd = "/vendor/lib/libxraudio-ovc.so";
    const char *so_path_mw = "/usr/lib/libxraudio-ovc.so";
@@ -859,4 +918,5 @@ void *vsdk_load_plugin_ffv_ovc(void) {
    }
    
    return(handle);
+   #endif
 }
