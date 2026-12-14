@@ -2803,8 +2803,6 @@ void xraudio_process_mic_data(xraudio_main_thread_params_t *params, xraudio_sess
          rc = instance->record_callback(instance->source, params, session, instance);
       }
    }
-   session->hal_mic_frame_ptr  = NULL; // mic_frame_data goes out of scope on return
-   session->hal_mic_frame_size = 0;
 
 
    if(params->kwd_plugin != NULL) {
@@ -2899,6 +2897,10 @@ void xraudio_process_mic_data(xraudio_main_thread_params_t *params, xraudio_sess
       }
       #endif
    }
+
+   // Invalidate the HAL frame after the last flush, as mic_frame_data goes out of scope on return
+   session->hal_mic_frame_ptr  = NULL;
+   session->hal_mic_frame_size = 0;
 }
 
 void xraudio_process_mic_error(xraudio_main_thread_params_t *params, xraudio_session_record_t *session) {
