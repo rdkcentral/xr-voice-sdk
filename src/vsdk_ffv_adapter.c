@@ -127,6 +127,14 @@ static FFVhalPowerMode_t vsdk_ffv_power_mode_from_xraudio(xraudio_power_mode_t p
    }
 }
 
+// The HAL only allows the keyword channel to be open in standby or full power
+static bool vsdk_ffv_keyword_channel_allowed(vsdk_ffv_hal_obj_t *obj) {
+   pthread_mutex_lock(&g_vsdk_ffv_session_mutex);
+   FFVhalPowerMode_t mode = vsdk_ffv_power_mode_from_xraudio(obj->power_mode);
+   pthread_mutex_unlock(&g_vsdk_ffv_session_mutex);
+   return((mode == STANDBY) || (mode == FULL_POWER));
+}
+
 static bool vsdk_ffv_source_is_local(xraudio_devices_input_t source) {
    return((XRAUDIO_DEVICE_INPUT_LOCAL_GET(source) != XRAUDIO_DEVICE_INPUT_NONE) || (source == XRAUDIO_DEVICE_INPUT_FF));
 }
@@ -729,6 +737,11 @@ static xraudio_hal_input_obj_t vsdk_ffv_adapter_input_open(xraudio_hal_obj_t hal
       return(NULL);
    }
 
+   if(!vsdk_ffv_keyword_channel_allowed(obj)) {
+      XLOGD_WARN("FFV keyword channel cannot be opened in power mode <%s>", xraudio_power_mode_str(obj->power_mode));
+      return(NULL);
+   }
+
    const char *channel = "KEYWORD";
    FFVhalFileDescriptor fd = -1;
    XLOGD_INFO("channel %s, device 0x%x", channel, device);
@@ -1052,6 +1065,12 @@ static bool vsdk_ffv_adapter_input_keyword_detector_reset(xraudio_hal_input_obj_
    }
    obj->bytes_read_total = 0;
    vsdk_ffv_stream_state_reset(obj->hal_obj);
+
+   // The channel is reopened by the power mode change that leaves sleep
+   if(!vsdk_ffv_keyword_channel_allowed(obj->hal_obj)) {
+      XLOGD_WARN("FFV keyword detection cannot be rearmed in power mode <%s>", xraudio_power_mode_str(obj->hal_obj->power_mode));
+      return(false);
+   }
 
    FFVhalFileDescriptor fd = -1;
    if((api->open_channel(obj->hal_obj->ffv_controller, obj->channel_type, &fd) != EX_NONE) || (fd < 0)) {

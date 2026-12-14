@@ -2803,6 +2803,8 @@ void xraudio_process_mic_data(xraudio_main_thread_params_t *params, xraudio_sess
          rc = instance->record_callback(instance->source, params, session, instance);
       }
    }
+   session->hal_mic_frame_ptr  = NULL; // mic_frame_data goes out of scope on return
+   session->hal_mic_frame_size = 0;
 
 
    if(params->kwd_plugin != NULL) {
@@ -3709,6 +3711,12 @@ int xraudio_in_write_to_pipe(xraudio_devices_input_t source, xraudio_main_thread
          size_t data_size;
          void * data_ptr;
 
+         bool hal_frame_output = (instance->format_out.encoding.type == XRAUDIO_ENCODING_PCM_RAW) ||
+                                 (instance->format_out.encoding.type == XRAUDIO_ENCODING_PCM && instance->format_out.sample_size == 4);
+         if(hal_frame_output && session->hal_mic_frame_ptr == NULL) { // The HAL frame only exists while it is being processed, so there is nothing to flush
+            return(rc);
+         }
+
          if(instance->format_out.encoding.type == XRAUDIO_ENCODING_PCM_RAW) {
             data_size = session->hal_mic_frame_size;
             data_ptr  = session->hal_mic_frame_ptr;
@@ -3718,6 +3726,11 @@ int xraudio_in_write_to_pipe(xraudio_devices_input_t source, xraudio_main_thread
                data_ptr  = session->hal_mic_frame_ptr;
             } else { // Single channel
                data_size = instance->frame_size_out;
+               // The HAL frame can be smaller than a 32-bit output frame (the native HAL delivers 16-bit samples)
+               if(data_size > session->hal_mic_frame_size || (size_t)data_size * chan > session->hal_mic_frame_size - data_size) {
+                  XLOGD_ERROR("32-bit output frame <%zu> chan <%u> exceeds HAL frame <%u>", data_size, chan, session->hal_mic_frame_size);
+                  return(-1);
+               }
                data_ptr  = &session->hal_mic_frame_ptr[data_size * chan];
             }
          } else {
