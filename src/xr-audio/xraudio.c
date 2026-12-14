@@ -1455,7 +1455,8 @@ xraudio_result_t xraudio_keyword_detect_restart(xraudio_object_t object) {
          XLOGD_ERROR("Unable to send message!");
          result = XRAUDIO_RESULT_ERROR_INTERNAL;
       } else {
-         sem_wait(&semaphore);
+         while(sem_wait(&semaphore) < 0 && errno == EINTR) {
+         }
       }
       sem_destroy(&semaphore);
    }
