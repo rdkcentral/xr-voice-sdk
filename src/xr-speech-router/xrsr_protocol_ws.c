@@ -34,14 +34,11 @@
 
 #define XRSR_HOSTNAME_VERIFY_POST_CHECK
 
-#ifdef WS_NOPOLL_PATCHES
-#define NOPOLL_CONN_SSL_HOST_VERIFY nopoll_conn_opts_ssl_host_verify
-#define NOPOLL_CONN_TLS_NEW         nopoll_conn_tls_new_auto
-#define NOPOLL_CONN_NEW             nopoll_conn_new_opts_auto
+// Only the RDK nopoll fork verifies host names internally (on by default), upstream nopoll has no such check to configure
+#if __has_include(<nopoll_hostname_validation.h>)
+#define NOPOLL_CONN_SSL_HOST_VERIFY(opts, verify) nopoll_conn_opts_ssl_host_verify(opts, verify)
 #else
-#define NOPOLL_CONN_SSL_HOST_VERIFY nopoll_conn_opts_ssl_peer_verify
-#define NOPOLL_CONN_TLS_NEW         nopoll_conn_tls_new6
-#define NOPOLL_CONN_NEW             nopoll_conn_new_opts
+#define NOPOLL_CONN_SSL_HOST_VERIFY(opts, verify)
 #endif
 
 static void xrsr_ws_event(xrsr_state_ws_t *ws, tStEventID id, bool from_state_handler);
@@ -54,6 +51,7 @@ static void xrsr_ws_nopoll_log(noPollCtx * ctx, noPollDebugLevel level, const ch
 static void xrsr_ws_process_timeout(void *data);
 static void xrsr_ws_speech_stream_end(xrsr_state_ws_t *ws, xrsr_stream_end_reason_t reason, bool detect_resume);
 static bool xrsr_ws_connect_new(xrsr_state_ws_t *ws);
+static noPollConn *xrsr_ws_conn_new(xrsr_state_ws_t *ws, bool ipv6, const char *path, const char *origin);
 static noPollConnOpts *xrsr_conn_opts_get(xrsr_state_ws_t *ws, const char *sat_token);
 
 static bool xrsr_ws_queue_msg_out(xrsr_state_ws_t *ws, const char *msg, uint32_t length);
@@ -471,7 +469,6 @@ bool xrsr_ws_connect(xrsr_state_ws_t *ws, xrsr_url_parts_t *url_parts, xrsr_src_
 bool xrsr_ws_connect_new(xrsr_state_ws_t *ws) {
    xrsr_url_parts_t *url_parts = ws->url_parts;
    xrsr_session_config_in_ws_t *config_in = &ws->session_config_in.ws;
-   noPollConnOpts *nopoll_opts = xrsr_conn_opts_get(ws, config_in->sat_token);
 
    const char *origin_fmt = "http://%s:%s";
    uint32_t origin_size = strlen(url_parts->host) + strlen(url_parts->port_str) + strlen(origin_fmt) - 3;
@@ -481,19 +478,27 @@ bool xrsr_ws_connect_new(xrsr_state_ws_t *ws) {
 
    XLOGD_INFO("src <%s> attempt <%u>", xrsr_src_str(ws->audio_src), ws->retry_cnt);
 
+   const char *ptr_path = NULL;
    if(ws->prot == XRSR_PROTOCOL_WSS) {
       if(config_in->client_cert.type != XRSR_CERT_TYPE_NONE) {
          nopoll_ctx_set_ssl_context_creator(ws->obj_ctx, xrsr_ws_ssl_ctx_creator, ws);
          nopoll_ctx_set_post_ssl_check(ws->obj_ctx, xrsr_ws_ssl_post_check_cb, ws);
       }
 
-      const char *ptr_path = strchrnul(&ws->url[6], '/'); // skip over wss:// and locate next /
-      ws->obj_conn = NOPOLL_CONN_TLS_NEW(ws->obj_ctx, nopoll_opts, url_parts->host, url_parts->port_str, NULL, ptr_path, NULL, origin);
+      ptr_path = strchrnul(&ws->url[6], '/'); // skip over wss:// and locate next /
    } else {
-      const char *ptr_path = strchrnul(&ws->url[5], '/'); // skip over ws:// and locate next /
-      ws->obj_conn = NOPOLL_CONN_NEW(ws->obj_ctx, nopoll_opts, url_parts->host, url_parts->port_str, NULL, ptr_path, NULL, origin);
+      ptr_path = strchrnul(&ws->url[5], '/'); // skip over ws:// and locate next /
    }
-   
+
+   ws->tls_started = false;
+   ws->obj_conn    = xrsr_ws_conn_new(ws, false, ptr_path, origin);
+
+   // Don't retry if IPv4 connected and the TLS checks then rejected the server
+   if(ws->obj_conn == NULL && !ws->tls_started) {
+      XLOGD_WARN("src <%s> IPv4 connect failed, trying IPv6", xrsr_src_str(ws->audio_src));
+      ws->obj_conn = xrsr_ws_conn_new(ws, true, ptr_path, origin);
+   }
+
    if(ws->obj_conn == NULL) {
       XLOGD_ERROR("src <%s> conn new", xrsr_src_str(ws->audio_src));
       return(false);
@@ -506,6 +511,31 @@ bool xrsr_ws_connect_new(xrsr_state_ws_t *ws) {
 
    nopoll_conn_set_on_close(ws->obj_conn, xrsr_ws_on_close, ws);
    return(true);
+}
+
+noPollConn *xrsr_ws_conn_new(xrsr_state_ws_t *ws, bool ipv6, const char *path, const char *origin) {
+   const char *host      = ws->url_parts->host;
+   const char *port      = ws->url_parts->port_str;
+   const char *sat_token = ws->session_config_in.ws.sat_token;
+
+   if(ws->prot != XRSR_PROTOCOL_WSS && ipv6) {
+      if(sat_token != NULL) { // nopoll_conn_new6 doesn't accept options, so the authorization header can't be sent
+         XLOGD_ERROR("src <%s> SAT token not supported for ws over IPv6", xrsr_src_str(ws->audio_src));
+         return(NULL);
+      }
+      return(nopoll_conn_new6(ws->obj_ctx, host, port, NULL, path, NULL, origin));
+   }
+
+   // nopoll releases the options when a connection attempt fails so each attempt needs its own
+   noPollConnOpts *opts = xrsr_conn_opts_get(ws, sat_token);
+
+   if(ws->prot != XRSR_PROTOCOL_WSS) {
+      return(nopoll_conn_new_opts(ws->obj_ctx, opts, host, port, NULL, path, NULL, origin));
+   }
+   if(ipv6) {
+      return(nopoll_conn_tls_new6(ws->obj_ctx, opts, host, port, NULL, path, NULL, origin));
+   }
+   return(nopoll_conn_tls_new(ws->obj_ctx, opts, host, port, NULL, path, NULL, origin));
 }
 
 noPollConnOpts *xrsr_conn_opts_get(xrsr_state_ws_t *ws, const char *sat_token) {
@@ -1540,6 +1570,7 @@ noPollPtr xrsr_ws_ssl_ctx_creator(noPollCtx * ctx, noPollConn * conn, noPollConn
       XLOGD_ERROR("server not supported");
       return(NULL);
    }
+   ws->tls_started = true;
    xrsr_session_config_in_ws_t *config_in = &ws->session_config_in.ws;
    #if (OPENSSL_VERSION_NUMBER >= 0x1010107fL)
    SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_client_method());

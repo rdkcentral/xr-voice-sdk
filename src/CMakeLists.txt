@@ -1,8 +1,4 @@
 option(RDK_VERSION_ENABLED,      "Build with RDK versioning support"           OFF)
-option(HTTP_ENABLED,             "speech router http protocol"                 OFF)
-option(WS_ENABLED,               "speech router websocket protocol"            OFF)
-option(WS_NOPOLL_PATCHES,        "speech router websocket nopoll patches"      OFF)
-option(SDT_ENABLED,              "speech router secure data transfer protocol" OFF)
 option(INSTALL_INTERNAL_HEADERS, "Install internal sub-component headers"      OFF)
 
 add_library(xr-voice-sdk SHARED)
@@ -73,33 +69,16 @@ if(RDK_VERSION_ENABLED)
    target_compile_definitions(xr-voice-sdk PUBLIC VSDK_RDK_VERSION)
 endif()
 
-if(HTTP_ENABLED)
-   target_sources(xr-voice-sdk PUBLIC xr-speech-router/xrsr_protocol_http.c xrsr_protocol_http_log_filter.c)
-   target_compile_definitions(xr-voice-sdk PUBLIC HTTP_ENABLED)
-   target_link_libraries(xr-voice-sdk curl)
+# WebSocket protocol
+target_sources(xr-voice-sdk PUBLIC xr-speech-router/xrsr_protocol_ws.c)
+target_compile_definitions(xr-voice-sdk PUBLIC WS_ENABLED)
+target_include_directories(xr-voice-sdk PUBLIC ${CMAKE_SYSROOT}/usr/include/nopoll/)
+target_link_libraries(xr-voice-sdk nopoll)
 
-   add_custom_command(
-   OUTPUT xrsr_protocol_http_log_filter.c
-   COMMAND ${STAGING_BINDIR_NATIVE}/gperf --output-file=xrsr_protocol_http_log_filter.c ${CMAKE_CURRENT_SOURCE_DIR}/xr-speech-router/xrsr_protocol_http_log_filter.hash
-   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/xr-speech-router/xrsr_protocol_http_log_filter.hash
-   VERBATIM)
-endif()
+# Secure data transfer protocol
+target_sources(xr-voice-sdk PUBLIC xr-speech-router/xrsr_protocol_sdt.c)
+target_compile_definitions(xr-voice-sdk PUBLIC SDT_ENABLED)
 
-if(WS_ENABLED)
-   target_sources(xr-voice-sdk PUBLIC xr-speech-router/xrsr_protocol_ws.c)
-   target_compile_definitions(xr-voice-sdk PUBLIC WS_ENABLED)
-   if(WS_NOPOLL_PATCHES)
-      target_compile_definitions(xr-voice-sdk PUBLIC WS_NOPOLL_PATCHES)
-   endif()
-   target_include_directories(xr-voice-sdk PUBLIC ${CMAKE_SYSROOT}/usr/include/nopoll/)
-   target_link_libraries(xr-voice-sdk nopoll)
-endif()
-
-if(SDT_ENABLED)
-   target_sources(xr-voice-sdk PUBLIC xr-speech-router/xrsr_protocol_sdt.c)
-   target_compile_definitions(xr-voice-sdk PUBLIC SDT_ENABLED)
-endif()
-   
 target_sources(xr-voice-sdk PUBLIC xr-audio/adpcm/adpcm_decode.c)
 target_compile_definitions(xr-voice-sdk PUBLIC XRAUDIO_DECODE_ADPCM)
 target_include_directories(xr-voice-sdk PUBLIC xr-audio/adpcm/)
