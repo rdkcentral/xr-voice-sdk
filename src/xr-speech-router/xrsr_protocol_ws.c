@@ -22,6 +22,13 @@
 #include <stdio.h>
 #include <string.h>
 #include <mqueue.h>
+#include <netdb.h>
+#include <poll.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <openssl/ssl.h>
 #include <openssl/pkcs12.h>
 #include <openssl/ocsp.h>
@@ -31,6 +38,7 @@
 
 #define XRSR_WS_CIPHER_LIST     "AES256-SHA256:AES128-GCM-SHA256:AES128-SHA256"
 #define XRSR_WS_RETRY_COUNT_MAX (16)
+#define XRSR_WS_GATEWAY_ADDRESS "10.0.0.1"
 
 #define XRSR_HOSTNAME_VERIFY_POST_CHECK
 
@@ -51,7 +59,7 @@ static void xrsr_ws_nopoll_log(noPollCtx * ctx, noPollDebugLevel level, const ch
 static void xrsr_ws_process_timeout(void *data);
 static void xrsr_ws_speech_stream_end(xrsr_state_ws_t *ws, xrsr_stream_end_reason_t reason, bool detect_resume);
 static bool xrsr_ws_connect_new(xrsr_state_ws_t *ws);
-static noPollConn *xrsr_ws_conn_new(xrsr_state_ws_t *ws, bool ipv6, const char *path, const char *origin);
+static int  xrsr_ws_socket_connect(xrsr_state_ws_t *ws, int family);
 static noPollConnOpts *xrsr_conn_opts_get(xrsr_state_ws_t *ws, const char *sat_token);
 
 static bool xrsr_ws_queue_msg_out(xrsr_state_ws_t *ws, const char *msg, uint32_t length);
@@ -478,25 +486,30 @@ bool xrsr_ws_connect_new(xrsr_state_ws_t *ws) {
 
    XLOGD_INFO("src <%s> attempt <%u>", xrsr_src_str(ws->audio_src), ws->retry_cnt);
 
-   const char *ptr_path = NULL;
+   // Connect the socket here, as nopoll can report a connection that was refused or timed out as created
+   int fd = xrsr_ws_socket_connect(ws, AF_INET);
+   if(fd < 0) {
+      XLOGD_WARN("src <%s> IPv4 connect failed, trying IPv6", xrsr_src_str(ws->audio_src));
+      fd = xrsr_ws_socket_connect(ws, AF_INET6);
+   }
+   if(fd < 0) {
+      XLOGD_ERROR("src <%s> unable to connect", xrsr_src_str(ws->audio_src));
+      return(false);
+   }
+
+   noPollConnOpts *nopoll_opts = xrsr_conn_opts_get(ws, config_in->sat_token);
+
    if(ws->prot == XRSR_PROTOCOL_WSS) {
       if(config_in->client_cert.type != XRSR_CERT_TYPE_NONE) {
          nopoll_ctx_set_ssl_context_creator(ws->obj_ctx, xrsr_ws_ssl_ctx_creator, ws);
          nopoll_ctx_set_post_ssl_check(ws->obj_ctx, xrsr_ws_ssl_post_check_cb, ws);
       }
 
-      ptr_path = strchrnul(&ws->url[6], '/'); // skip over wss:// and locate next /
+      const char *ptr_path = strchrnul(&ws->url[6], '/'); // skip over wss:// and locate next /
+      ws->obj_conn = nopoll_conn_tls_new_with_socket(ws->obj_ctx, nopoll_opts, fd, url_parts->host, url_parts->port_str, NULL, ptr_path, NULL, origin);
    } else {
-      ptr_path = strchrnul(&ws->url[5], '/'); // skip over ws:// and locate next /
-   }
-
-   ws->tls_started = false;
-   ws->obj_conn    = xrsr_ws_conn_new(ws, false, ptr_path, origin);
-
-   // Don't retry if IPv4 connected and the TLS checks then rejected the server
-   if(ws->obj_conn == NULL && !ws->tls_started) {
-      XLOGD_WARN("src <%s> IPv4 connect failed, trying IPv6", xrsr_src_str(ws->audio_src));
-      ws->obj_conn = xrsr_ws_conn_new(ws, true, ptr_path, origin);
+      const char *ptr_path = strchrnul(&ws->url[5], '/'); // skip over ws:// and locate next /
+      ws->obj_conn = nopoll_conn_new_with_socket(ws->obj_ctx, nopoll_opts, fd, url_parts->host, url_parts->port_str, NULL, ptr_path, NULL, origin);
    }
 
    if(ws->obj_conn == NULL) {
@@ -513,29 +526,56 @@ bool xrsr_ws_connect_new(xrsr_state_ws_t *ws) {
    return(true);
 }
 
-noPollConn *xrsr_ws_conn_new(xrsr_state_ws_t *ws, bool ipv6, const char *path, const char *origin) {
-   const char *host      = ws->url_parts->host;
-   const char *port      = ws->url_parts->port_str;
-   const char *sat_token = ws->session_config_in.ws.sat_token;
+int xrsr_ws_socket_connect(xrsr_state_ws_t *ws, int family) {
+   const char *host       = ws->url_parts->host;
+   const char *family_str = (family == AF_INET6) ? "IPv6" : "IPv4";
+   struct addrinfo hints  = { .ai_family = family, .ai_socktype = SOCK_STREAM };
+   struct addrinfo *addr  = NULL;
 
-   if(ws->prot != XRSR_PROTOCOL_WSS && ipv6) {
-      if(sat_token != NULL) { // nopoll_conn_new6 doesn't accept options, so the authorization header can't be sent
-         XLOGD_ERROR("src <%s> SAT token not supported for ws over IPv6", xrsr_src_str(ws->audio_src));
-         return(NULL);
+   int rc = getaddrinfo(host, ws->url_parts->port_str, &hints, &addr);
+   if(rc != 0) {
+      XLOGD_WARN("src <%s> unable to resolve %s address of %s <%s>", xrsr_src_str(ws->audio_src), family_str, host, gai_strerror(rc));
+      return(-1);
+   }
+
+   char addr_str[INET6_ADDRSTRLEN] = {'\0'};
+   getnameinfo(addr->ai_addr, addr->ai_addrlen, addr_str, sizeof(addr_str), NULL, 0, NI_NUMERICHOST);
+   XLOGD_INFO("src <%s> %s address of %s is %s", xrsr_src_str(ws->audio_src), family_str, host, addr_str);
+
+   int fd  = -1;
+   int err = 0;
+   if(0 == strcmp(addr_str, XRSR_WS_GATEWAY_ADDRESS)) { // The gateway answers with its own address when it has no service
+      err = EHOSTUNREACH;
+   } else if((fd = socket(addr->ai_family, addr->ai_socktype | SOCK_NONBLOCK, addr->ai_protocol)) < 0) {
+      err = errno;
+   } else if(connect(fd, addr->ai_addr, addr->ai_addrlen) != 0) {
+      err = errno;
+      if(err == EINPROGRESS) {
+         struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+         socklen_t err_len = sizeof(err);
+         rc = TEMP_FAILURE_RETRY(poll(&pfd, 1, ws->timeout_connect));
+         if(rc == 0) {
+            err = ETIMEDOUT;
+         } else if(rc < 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &err_len) != 0) {
+            err = errno;
+         }
       }
-      return(nopoll_conn_new6(ws->obj_ctx, host, port, NULL, path, NULL, origin));
+   }
+   freeaddrinfo(addr);
+
+   if(err != 0) {
+      XLOGD_WARN("src <%s> unable to connect to %s over %s <%s>", xrsr_src_str(ws->audio_src), host, family_str, strerror(err));
+      if(fd >= 0) {
+         close(fd);
+      }
+      return(-1);
    }
 
-   // nopoll releases the options when a connection attempt fails so each attempt needs its own
-   noPollConnOpts *opts = xrsr_conn_opts_get(ws, sat_token);
-
-   if(ws->prot != XRSR_PROTOCOL_WSS) {
-      return(nopoll_conn_new_opts(ws->obj_ctx, opts, host, port, NULL, path, NULL, origin));
+   int nodelay = 1;
+   if(setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) != 0) {
+      XLOGD_WARN("src <%s> unable to set TCP_NODELAY <%s>", xrsr_src_str(ws->audio_src), strerror(errno));
    }
-   if(ipv6) {
-      return(nopoll_conn_tls_new6(ws->obj_ctx, opts, host, port, NULL, path, NULL, origin));
-   }
-   return(nopoll_conn_tls_new(ws->obj_ctx, opts, host, port, NULL, path, NULL, origin));
+   return(fd);
 }
 
 noPollConnOpts *xrsr_conn_opts_get(xrsr_state_ws_t *ws, const char *sat_token) {
@@ -1570,7 +1610,6 @@ noPollPtr xrsr_ws_ssl_ctx_creator(noPollCtx * ctx, noPollConn * conn, noPollConn
       XLOGD_ERROR("server not supported");
       return(NULL);
    }
-   ws->tls_started = true;
    xrsr_session_config_in_ws_t *config_in = &ws->session_config_in.ws;
    #if (OPENSSL_VERSION_NUMBER >= 0x1010107fL)
    SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_client_method());

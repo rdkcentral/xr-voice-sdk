@@ -95,7 +95,6 @@ typedef struct {
    /* WS Library Specific attributes */
    noPollCtx *                   obj_ctx;
    noPollConn *                  obj_conn;
-   bool                          tls_started;
    NOPOLL_SOCKET                 socket;
    noPollMsg *                   pending_msg;
 
