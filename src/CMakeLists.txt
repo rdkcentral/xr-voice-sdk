@@ -4,6 +4,8 @@ option(WS_ENABLED,               "speech router websocket protocol"            O
 option(WS_NOPOLL_PATCHES,        "speech router websocket nopoll patches"      OFF)
 option(SDT_ENABLED,              "speech router secure data transfer protocol" OFF)
 option(INSTALL_INTERNAL_HEADERS, "Install internal sub-component headers"      OFF)
+option(USE_RDKE_HAL "Use the native RDK-E FFV HAL instead of the RDK-V HAL, KWD and ALG plugins" OFF)
+#USE_RDKE_HAL must be set by a recipe rather than here but leaving this in for test purposes
 
 add_library(xr-voice-sdk SHARED)
 set_target_properties(xr-voice-sdk PROPERTIES
@@ -35,6 +37,7 @@ target_sources(xr-voice-sdk PUBLIC
                xraudio_config.h
                rdkx_logger.h
                vsdk.c
+               vsdk_ffv_adapter.c
                rdkx_logger_modules.c
                rdkx_logger_level.c
                rdkx_logger_modules_lookup.c
@@ -63,6 +66,10 @@ target_sources(xr-voice-sdk PUBLIC
 target_compile_options(xr-voice-sdk PUBLIC -fPIC -rdynamic -Wall -Werror)
 
 target_compile_definitions(xr-voice-sdk PUBLIC _REENTRANT _POSIX_C_SOURCE=200809L _GNU_SOURCE)
+
+if(USE_RDKE_HAL)
+   target_compile_definitions(xr-voice-sdk PUBLIC USE_RDKE_HAL)
+endif()
 
 target_link_libraries(xr-voice-sdk c bsd m pthread anl uuid jansson)
 
