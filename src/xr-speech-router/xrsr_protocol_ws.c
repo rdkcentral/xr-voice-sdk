@@ -22,6 +22,13 @@
 #include <stdio.h>
 #include <string.h>
 #include <mqueue.h>
+#include <netdb.h>
+#include <poll.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <openssl/ssl.h>
 #include <openssl/pkcs12.h>
 #include <openssl/ocsp.h>
@@ -31,17 +38,15 @@
 
 #define XRSR_WS_CIPHER_LIST     "AES256-SHA256:AES128-GCM-SHA256:AES128-SHA256"
 #define XRSR_WS_RETRY_COUNT_MAX (16)
+#define XRSR_WS_GATEWAY_ADDRESS "10.0.0.1"
 
 #define XRSR_HOSTNAME_VERIFY_POST_CHECK
 
-#ifdef WS_NOPOLL_PATCHES
-#define NOPOLL_CONN_SSL_HOST_VERIFY nopoll_conn_opts_ssl_host_verify
-#define NOPOLL_CONN_TLS_NEW         nopoll_conn_tls_new_auto
-#define NOPOLL_CONN_NEW             nopoll_conn_new_opts_auto
+// Only the RDK nopoll fork verifies host names internally (on by default), upstream nopoll has no such check to configure
+#if __has_include(<nopoll_hostname_validation.h>)
+#define NOPOLL_CONN_SSL_HOST_VERIFY(opts, verify) nopoll_conn_opts_ssl_host_verify(opts, verify)
 #else
-#define NOPOLL_CONN_SSL_HOST_VERIFY nopoll_conn_opts_ssl_peer_verify
-#define NOPOLL_CONN_TLS_NEW         nopoll_conn_tls_new6
-#define NOPOLL_CONN_NEW             nopoll_conn_new_opts
+#define NOPOLL_CONN_SSL_HOST_VERIFY(opts, verify)
 #endif
 
 static void xrsr_ws_event(xrsr_state_ws_t *ws, tStEventID id, bool from_state_handler);
@@ -54,6 +59,8 @@ static void xrsr_ws_nopoll_log(noPollCtx * ctx, noPollDebugLevel level, const ch
 static void xrsr_ws_process_timeout(void *data);
 static void xrsr_ws_speech_stream_end(xrsr_state_ws_t *ws, xrsr_stream_end_reason_t reason, bool detect_resume);
 static bool xrsr_ws_connect_new(xrsr_state_ws_t *ws);
+static int  xrsr_ws_socket_connect(xrsr_state_ws_t *ws, int family);
+static int  xrsr_ws_addr_connect(const struct addrinfo *addr, int timeout_ms);
 static noPollConnOpts *xrsr_conn_opts_get(xrsr_state_ws_t *ws, const char *sat_token);
 
 static bool xrsr_ws_queue_msg_out(xrsr_state_ws_t *ws, const char *msg, uint32_t length);
@@ -471,7 +478,6 @@ bool xrsr_ws_connect(xrsr_state_ws_t *ws, xrsr_url_parts_t *url_parts, xrsr_src_
 bool xrsr_ws_connect_new(xrsr_state_ws_t *ws) {
    xrsr_url_parts_t *url_parts = ws->url_parts;
    xrsr_session_config_in_ws_t *config_in = &ws->session_config_in.ws;
-   noPollConnOpts *nopoll_opts = xrsr_conn_opts_get(ws, config_in->sat_token);
 
    const char *origin_fmt = "http://%s:%s";
    uint32_t origin_size = strlen(url_parts->host) + strlen(url_parts->port_str) + strlen(origin_fmt) - 3;
@@ -481,6 +487,19 @@ bool xrsr_ws_connect_new(xrsr_state_ws_t *ws) {
 
    XLOGD_INFO("src <%s> attempt <%u>", xrsr_src_str(ws->audio_src), ws->retry_cnt);
 
+   // Connect the socket here, as nopoll can report a connection that was refused or timed out as created
+   int fd = xrsr_ws_socket_connect(ws, AF_INET);
+   if(fd < 0) {
+      XLOGD_WARN("src <%s> IPv4 connect failed, trying IPv6", xrsr_src_str(ws->audio_src));
+      fd = xrsr_ws_socket_connect(ws, AF_INET6);
+   }
+   if(fd < 0) {
+      XLOGD_ERROR("src <%s> unable to connect", xrsr_src_str(ws->audio_src));
+      return(false);
+   }
+
+   noPollConnOpts *nopoll_opts = xrsr_conn_opts_get(ws, config_in->sat_token);
+
    if(ws->prot == XRSR_PROTOCOL_WSS) {
       if(config_in->client_cert.type != XRSR_CERT_TYPE_NONE) {
          nopoll_ctx_set_ssl_context_creator(ws->obj_ctx, xrsr_ws_ssl_ctx_creator, ws);
@@ -488,12 +507,12 @@ bool xrsr_ws_connect_new(xrsr_state_ws_t *ws) {
       }
 
       const char *ptr_path = strchrnul(&ws->url[6], '/'); // skip over wss:// and locate next /
-      ws->obj_conn = NOPOLL_CONN_TLS_NEW(ws->obj_ctx, nopoll_opts, url_parts->host, url_parts->port_str, NULL, ptr_path, NULL, origin);
+      ws->obj_conn = nopoll_conn_tls_new_with_socket(ws->obj_ctx, nopoll_opts, fd, url_parts->host, url_parts->port_str, NULL, ptr_path, NULL, origin);
    } else {
       const char *ptr_path = strchrnul(&ws->url[5], '/'); // skip over ws:// and locate next /
-      ws->obj_conn = NOPOLL_CONN_NEW(ws->obj_ctx, nopoll_opts, url_parts->host, url_parts->port_str, NULL, ptr_path, NULL, origin);
+      ws->obj_conn = nopoll_conn_new_with_socket(ws->obj_ctx, nopoll_opts, fd, url_parts->host, url_parts->port_str, NULL, ptr_path, NULL, origin);
    }
-   
+
    if(ws->obj_conn == NULL) {
       XLOGD_ERROR("src <%s> conn new", xrsr_src_str(ws->audio_src));
       return(false);
@@ -506,6 +525,79 @@ bool xrsr_ws_connect_new(xrsr_state_ws_t *ws) {
 
    nopoll_conn_set_on_close(ws->obj_conn, xrsr_ws_on_close, ws);
    return(true);
+}
+
+int xrsr_ws_socket_connect(xrsr_state_ws_t *ws, int family) {
+   const char *host       = ws->url_parts->host;
+   const char *family_str = (family == AF_INET6) ? "IPv6" : "IPv4";
+   struct addrinfo hints  = { .ai_family = family, .ai_socktype = SOCK_STREAM };
+   struct addrinfo *addrs = NULL;
+
+   int rc = getaddrinfo(host, ws->url_parts->port_str, &hints, &addrs);
+   if(rc != 0) {
+      XLOGD_WARN("src <%s> unable to resolve %s address of %s <%s>", xrsr_src_str(ws->audio_src), family_str, host, gai_strerror(rc));
+      return(-1);
+   }
+
+   // This blocks the router thread, so IPv4 and IPv6 each get half of the connect timeout
+   rdkx_timestamp_t deadline;
+   rdkx_timestamp_get(&deadline);
+   rdkx_timestamp_add_ms(&deadline, ws->timeout_connect / 2);
+
+   int fd = -1;
+   for(struct addrinfo *addr = addrs; addr != NULL && fd < 0; addr = addr->ai_next) {
+      char addr_str[NI_MAXHOST] = {'\0'};
+      getnameinfo(addr->ai_addr, addr->ai_addrlen, addr_str, sizeof(addr_str), NULL, 0, NI_NUMERICHOST);
+      XLOGD_INFO("src <%s> %s address of %s is %s", xrsr_src_str(ws->audio_src), family_str, host, addr_str);
+
+      // The gateway resolves names to its own address when it has no service
+      if(0 == strcmp(addr_str, XRSR_WS_GATEWAY_ADDRESS) && 0 != strcmp(host, addr_str)) {
+         XLOGD_WARN("src <%s> ignoring gateway address for %s", xrsr_src_str(ws->audio_src), host);
+         continue;
+      }
+
+      fd = xrsr_ws_addr_connect(addr, (int)rdkx_timestamp_until_ms(deadline));
+      if(fd < 0) {
+         XLOGD_WARN("src <%s> unable to connect to %s <%s>", xrsr_src_str(ws->audio_src), addr_str, strerror(errno));
+      }
+   }
+   freeaddrinfo(addrs);
+   return(fd);
+}
+
+// Returns a connected non-blocking socket, or -1 with errno set
+int xrsr_ws_addr_connect(const struct addrinfo *addr, int timeout_ms) {
+   int fd = socket(addr->ai_family, addr->ai_socktype | SOCK_NONBLOCK, addr->ai_protocol);
+   if(fd < 0) {
+      return(-1);
+   }
+
+   int err = 0;
+   if(connect(fd, addr->ai_addr, addr->ai_addrlen) != 0) {
+      err = errno;
+      if(err == EINPROGRESS) {
+         struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+         socklen_t err_len = sizeof(err);
+         int rc = TEMP_FAILURE_RETRY(poll(&pfd, 1, timeout_ms));
+         if(rc == 0) {
+            err = ETIMEDOUT;
+         } else if(rc < 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &err_len) != 0) {
+            err = errno;
+         }
+      }
+   }
+
+   int nodelay = 1;
+   if(err == 0 && setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) != 0) {
+      err = errno;
+   }
+
+   if(err != 0) {
+      close(fd);
+      errno = err;
+      return(-1);
+   }
+   return(fd);
 }
 
 noPollConnOpts *xrsr_conn_opts_get(xrsr_state_ws_t *ws, const char *sat_token) {
