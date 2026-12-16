@@ -60,6 +60,7 @@ static void xrsr_ws_process_timeout(void *data);
 static void xrsr_ws_speech_stream_end(xrsr_state_ws_t *ws, xrsr_stream_end_reason_t reason, bool detect_resume);
 static bool xrsr_ws_connect_new(xrsr_state_ws_t *ws);
 static int  xrsr_ws_socket_connect(xrsr_state_ws_t *ws, int family);
+static int  xrsr_ws_addr_connect(const struct addrinfo *addr, int timeout_ms);
 static noPollConnOpts *xrsr_conn_opts_get(xrsr_state_ws_t *ws, const char *sat_token);
 
 static bool xrsr_ws_queue_msg_out(xrsr_state_ws_t *ws, const char *msg, uint32_t length);
@@ -530,30 +531,54 @@ int xrsr_ws_socket_connect(xrsr_state_ws_t *ws, int family) {
    const char *host       = ws->url_parts->host;
    const char *family_str = (family == AF_INET6) ? "IPv6" : "IPv4";
    struct addrinfo hints  = { .ai_family = family, .ai_socktype = SOCK_STREAM };
-   struct addrinfo *addr  = NULL;
+   struct addrinfo *addrs = NULL;
 
-   int rc = getaddrinfo(host, ws->url_parts->port_str, &hints, &addr);
+   int rc = getaddrinfo(host, ws->url_parts->port_str, &hints, &addrs);
    if(rc != 0) {
       XLOGD_WARN("src <%s> unable to resolve %s address of %s <%s>", xrsr_src_str(ws->audio_src), family_str, host, gai_strerror(rc));
       return(-1);
    }
 
-   char addr_str[INET6_ADDRSTRLEN] = {'\0'};
-   getnameinfo(addr->ai_addr, addr->ai_addrlen, addr_str, sizeof(addr_str), NULL, 0, NI_NUMERICHOST);
-   XLOGD_INFO("src <%s> %s address of %s is %s", xrsr_src_str(ws->audio_src), family_str, host, addr_str);
+   // This blocks the router thread, so IPv4 and IPv6 each get half of the connect timeout
+   rdkx_timestamp_t deadline;
+   rdkx_timestamp_get(&deadline);
+   rdkx_timestamp_add_ms(&deadline, ws->timeout_connect / 2);
 
-   int fd  = -1;
+   int fd = -1;
+   for(struct addrinfo *addr = addrs; addr != NULL && fd < 0; addr = addr->ai_next) {
+      char addr_str[NI_MAXHOST] = {'\0'};
+      getnameinfo(addr->ai_addr, addr->ai_addrlen, addr_str, sizeof(addr_str), NULL, 0, NI_NUMERICHOST);
+      XLOGD_INFO("src <%s> %s address of %s is %s", xrsr_src_str(ws->audio_src), family_str, host, addr_str);
+
+      // The gateway resolves names to its own address when it has no service
+      if(0 == strcmp(addr_str, XRSR_WS_GATEWAY_ADDRESS) && 0 != strcmp(host, addr_str)) {
+         XLOGD_WARN("src <%s> ignoring gateway address for %s", xrsr_src_str(ws->audio_src), host);
+         continue;
+      }
+
+      fd = xrsr_ws_addr_connect(addr, (int)rdkx_timestamp_until_ms(deadline));
+      if(fd < 0) {
+         XLOGD_WARN("src <%s> unable to connect to %s <%s>", xrsr_src_str(ws->audio_src), addr_str, strerror(errno));
+      }
+   }
+   freeaddrinfo(addrs);
+   return(fd);
+}
+
+// Returns a connected non-blocking socket, or -1 with errno set
+int xrsr_ws_addr_connect(const struct addrinfo *addr, int timeout_ms) {
+   int fd = socket(addr->ai_family, addr->ai_socktype | SOCK_NONBLOCK, addr->ai_protocol);
+   if(fd < 0) {
+      return(-1);
+   }
+
    int err = 0;
-   if(0 == strcmp(addr_str, XRSR_WS_GATEWAY_ADDRESS)) { // The gateway answers with its own address when it has no service
-      err = EHOSTUNREACH;
-   } else if((fd = socket(addr->ai_family, addr->ai_socktype | SOCK_NONBLOCK, addr->ai_protocol)) < 0) {
-      err = errno;
-   } else if(connect(fd, addr->ai_addr, addr->ai_addrlen) != 0) {
+   if(connect(fd, addr->ai_addr, addr->ai_addrlen) != 0) {
       err = errno;
       if(err == EINPROGRESS) {
          struct pollfd pfd = { .fd = fd, .events = POLLOUT };
          socklen_t err_len = sizeof(err);
-         rc = TEMP_FAILURE_RETRY(poll(&pfd, 1, ws->timeout_connect));
+         int rc = TEMP_FAILURE_RETRY(poll(&pfd, 1, timeout_ms));
          if(rc == 0) {
             err = ETIMEDOUT;
          } else if(rc < 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &err_len) != 0) {
@@ -561,19 +586,16 @@ int xrsr_ws_socket_connect(xrsr_state_ws_t *ws, int family) {
          }
       }
    }
-   freeaddrinfo(addr);
-
-   if(err != 0) {
-      XLOGD_WARN("src <%s> unable to connect to %s over %s <%s>", xrsr_src_str(ws->audio_src), host, family_str, strerror(err));
-      if(fd >= 0) {
-         close(fd);
-      }
-      return(-1);
-   }
 
    int nodelay = 1;
-   if(setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) != 0) {
-      XLOGD_WARN("src <%s> unable to set TCP_NODELAY <%s>", xrsr_src_str(ws->audio_src), strerror(errno));
+   if(err == 0 && setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) != 0) {
+      err = errno;
+   }
+
+   if(err != 0) {
+      close(fd);
+      errno = err;
+      return(-1);
    }
    return(fd);
 }
